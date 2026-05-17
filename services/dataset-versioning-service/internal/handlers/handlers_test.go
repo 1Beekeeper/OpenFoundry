@@ -1,0 +1,3513 @@
+package handlers_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	authmw "github.com/openfoundry/openfoundry-go/libs/auth-middleware"
+	storageabstraction "github.com/openfoundry/openfoundry-go/libs/storage-abstraction"
+	"github.com/openfoundry/openfoundry-go/services/dataset-versioning-service/internal/handlers"
+	"github.com/openfoundry/openfoundry-go/services/dataset-versioning-service/internal/models"
+	"github.com/openfoundry/openfoundry-go/services/dataset-versioning-service/internal/repo"
+)
+
+func assertJSONErrorCode(t *testing.T, rec *httptest.ResponseRecorder, want string) {
+	t.Helper()
+	var body map[string]string
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	require.Equal(t, want, body["code"])
+	require.NotEmpty(t, body["error"])
+}
+
+func TestDatasetJSONShape(t *testing.T) {
+	t.Parallel()
+	d := models.Dataset{
+		ID: uuid.New(), Name: "sales", Description: "fact",
+		Format: "parquet", StoragePath: "bronze/abc",
+		SizeBytes: 1024, RowCount: 100,
+		OwnerID:            uuid.New(),
+		Tags:               []string{"finance", "daily"},
+		CurrentVersion:     1,
+		ActiveBranch:       "main",
+		Metadata:           []byte(`{}`),
+		HealthStatus:       "unknown",
+		ParentFolderRID:    "ri.openfoundry.main.folder.root",
+		FolderPath:         "/datasets",
+		ProjectID:          "default",
+		ProjectRID:         "ri.openfoundry.main.project.default",
+		Path:               "/datasets/sales",
+		ResourceVisibility: "private",
+		CreatedAt:          time.Date(2026, 5, 6, 0, 0, 0, 0, time.UTC),
+		UpdatedAt:          time.Date(2026, 5, 6, 0, 0, 0, 0, time.UTC),
+	}
+	out, err := json.Marshal(d)
+	require.NoError(t, err)
+	var view map[string]any
+	require.NoError(t, json.Unmarshal(out, &view))
+	for _, k := range []string{
+		"id", "name", "description", "format", "storage_path", "size_bytes",
+		"row_count", "owner_id", "tags", "current_version", "active_branch",
+		"metadata", "health_status", "current_view_id", "created_at", "updated_at",
+		"parent_folder_rid", "folder_path", "project_id", "project_rid", "path", "resource_visibility",
+	} {
+		assert.Contains(t, view, k)
+	}
+	assert.Equal(t, "parquet", view["format"])
+	assert.Equal(t, "main", view["active_branch"])
+	assert.Equal(t, "unknown", view["health_status"])
+}
+
+func TestCreateDatasetRequiresAuth(t *testing.T) {
+	t.Parallel()
+	h := &handlers.Handlers{}
+	req := httptest.NewRequest("POST", "/datasets",
+		strings.NewReader(`{"name":"x"}`))
+	rec := httptest.NewRecorder()
+	h.CreateDataset(rec, req)
+	assert.Equal(t, 401, rec.Code)
+}
+
+func TestCreateDatasetRejectsEmptyName(t *testing.T) {
+	t.Parallel()
+	h := &handlers.Handlers{}
+	c := &authmw.Claims{Sub: uuid.New(), Roles: []string{"admin"}}
+	req := httptest.NewRequest("POST", "/datasets",
+		strings.NewReader(`{"name":""}`))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	rec := httptest.NewRecorder()
+	h.CreateDataset(rec, req)
+	assert.Equal(t, 400, rec.Code)
+	assert.Contains(t, rec.Body.String(), "dataset name is required")
+}
+
+func TestCreateDatasetRejectsUnsupportedFormat(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore(uuid.New())
+	h := &handlers.Handlers{Repo: store}
+	c := &authmw.Claims{Sub: uuid.New(), Roles: []string{"admin"}}
+	req := httptest.NewRequest("POST", "/datasets",
+		strings.NewReader(`{"name":"orders","format":"excel"}`))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	rec := httptest.NewRecorder()
+	h.CreateDataset(rec, req)
+	assert.Equal(t, 400, rec.Code)
+	assert.Contains(t, rec.Body.String(), "unsupported dataset format")
+}
+
+func TestCreateDatasetRejectsUnsupportedHealthStatus(t *testing.T) {
+	t.Parallel()
+	store := newFakeStore(uuid.New())
+	h := &handlers.Handlers{Repo: store}
+	c := &authmw.Claims{Sub: uuid.New(), Roles: []string{"admin"}}
+	req := httptest.NewRequest("POST", "/datasets",
+		strings.NewReader(`{"name":"orders","health_status":"green"}`))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	rec := httptest.NewRecorder()
+	h.CreateDataset(rec, req)
+	assert.Equal(t, 400, rec.Code)
+	assert.Contains(t, rec.Body.String(), "health_status must be one of")
+}
+
+func TestCreateDatasetForbidsCallerWithoutWriteScope(t *testing.T) {
+	t.Parallel()
+	h := &handlers.Handlers{}
+	c := &authmw.Claims{Sub: uuid.New()}
+	req := httptest.NewRequest("POST", "/datasets",
+		strings.NewReader(`{"name":"orders"}`))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	rec := httptest.NewRecorder()
+	h.CreateDataset(rec, req)
+	assert.Equal(t, 403, rec.Code)
+	assert.Contains(t, rec.Body.String(), "dataset.write")
+}
+
+func TestCreateDatasetDefaultsAndPersists(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	c := &authmw.Claims{Sub: owner, Roles: []string{"admin"}}
+	req := httptest.NewRequest("POST", "/datasets",
+		strings.NewReader(`{"name":"orders"}`))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	rec := httptest.NewRecorder()
+	h.CreateDataset(rec, req)
+	require.Equal(t, 201, rec.Code)
+	var got models.Dataset
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	assert.Equal(t, "orders", got.Name)
+	assert.Equal(t, "parquet", got.Format)
+	assert.Equal(t, "unknown", got.HealthStatus)
+	assert.Equal(t, "main", got.ActiveBranch)
+	assert.True(t, strings.HasPrefix(got.StoragePath, "bronze/"))
+	assert.Equal(t, "private", got.ResourceVisibility)
+	assert.Equal(t, "/datasets/orders", got.Path)
+	require.Len(t, store.branches[got.ID], 1)
+}
+
+func TestUpdateDatasetRejectsUnknownHealthStatus(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("PATCH", store, owner, `{"health_status":"green"}`)
+	rec := httptest.NewRecorder()
+	h.UpdateDataset(rec, req)
+	assert.Equal(t, 400, rec.Code)
+	assert.Contains(t, rec.Body.String(), "health_status must be one of")
+}
+
+func TestUpdateDatasetAppliesPatch(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("PATCH", store, owner, `{"description":"new","health_status":"healthy"}`)
+	rec := httptest.NewRecorder()
+	h.UpdateDataset(rec, req)
+	require.Equal(t, 200, rec.Code)
+	var got models.Dataset
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	assert.Equal(t, "new", got.Description)
+	assert.Equal(t, "healthy", got.HealthStatus)
+}
+
+func TestUpdateDatasetMovesRenamesAndChangesVisibility(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("PATCH", store, owner, `{"display_name":"curated_orders","folder_path":"/finance/curated","project_id":"finance","resource_visibility":"shared"}`)
+	rec := httptest.NewRecorder()
+	h.UpdateDataset(rec, req)
+	require.Equal(t, 200, rec.Code)
+	var got models.Dataset
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	assert.Equal(t, "curated_orders", got.DisplayName)
+	assert.Equal(t, "/finance/curated", got.FolderPath)
+	assert.Equal(t, "/finance/curated/curated_orders", got.Path)
+	assert.Equal(t, "finance", got.ProjectID)
+	assert.Equal(t, "shared", got.ResourceVisibility)
+}
+
+func TestDeleteDatasetRequiresWriteScope(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	c := &authmw.Claims{Sub: owner}
+	target := store.datasets[0].ID.String()
+	req := httptest.NewRequest("DELETE", "/datasets/"+target, nil)
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	req = withRouteParam(req, "id", target)
+	rec := httptest.NewRecorder()
+	h.DeleteDataset(rec, req)
+	assert.Equal(t, 403, rec.Code)
+}
+
+func TestDeleteDatasetSoftDeletesAndRestoreBringsItBack(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("DELETE", store, owner, ``)
+	rec := httptest.NewRecorder()
+	h.DeleteDataset(rec, req)
+	require.Equal(t, 204, rec.Code)
+
+	deletedID := store.datasets[0].ID
+	_, err := store.ResolveDatasetID(context.Background(), deletedID.String())
+	require.ErrorIs(t, err, repo.ErrNotFound)
+	require.NotNil(t, store.datasets[0].DeletedAt)
+
+	restoreReq := httptest.NewRequest("POST", "/datasets/"+deletedID.String()+":restore", nil)
+	restoreReq = restoreReq.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: owner, Roles: []string{"admin"}}))
+	restoreReq = withRouteParam(restoreReq, "id", deletedID.String())
+	restoreRec := httptest.NewRecorder()
+	h.RestoreDataset(restoreRec, restoreReq)
+	require.Equal(t, 200, restoreRec.Code)
+	require.Nil(t, store.datasets[0].DeletedAt)
+}
+
+func TestHardDeleteDatasetPurgesRow(t *testing.T) {
+	t.Parallel()
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	target := store.datasets[0].ID.String()
+	req := httptest.NewRequest("DELETE", "/datasets/"+target+"?hard=true", nil)
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: owner, Roles: []string{"admin"}}))
+	req = withRouteParam(req, "id", target)
+	rec := httptest.NewRecorder()
+	h.DeleteDataset(rec, req)
+	require.Equal(t, 204, rec.Code)
+	require.Empty(t, store.datasets)
+}
+
+func TestListDatasetsRequiresAuth(t *testing.T) {
+	t.Parallel()
+	h := &handlers.Handlers{}
+	req := httptest.NewRequest("GET", "/datasets", nil)
+	rec := httptest.NewRecorder()
+	h.ListDatasets(rec, req)
+	assert.Equal(t, 401, rec.Code)
+}
+
+func TestListDatasetsRejectsBadOwnerID(t *testing.T) {
+	t.Parallel()
+	h := &handlers.Handlers{}
+	c := &authmw.Claims{Sub: uuid.New()}
+	req := httptest.NewRequest("GET", "/datasets?owner_id=not-uuid", nil)
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), c))
+	rec := httptest.NewRecorder()
+	h.ListDatasets(rec, req)
+	assert.Equal(t, 400, rec.Code)
+}
+
+type fakeStore struct {
+	datasets            []models.Dataset
+	versions            map[uuid.UUID][]models.DatasetVersion
+	branches            map[uuid.UUID][]models.DatasetBranch
+	files               map[uuid.UUID][]models.DatasetFile
+	transactions        map[uuid.UUID]string
+	runtimeTransactions map[uuid.UUID]models.RuntimeTransaction
+	markings            map[uuid.UUID][]models.EffectiveMarking
+	permissions         map[uuid.UUID][]models.DatasetPermissionEdge
+	lineageLinks        map[uuid.UUID][]models.DatasetLineageLink
+	fileIndex           map[uuid.UUID][]models.DatasetFileIndexEntry
+	stagedFiles         map[uuid.UUID][]models.StageTransactionFile
+	views               map[uuid.UUID][]models.DatasetView
+	viewBacking         map[uuid.UUID][]models.ViewBackingDataset
+	viewPrimaryKeys     map[uuid.UUID][]string
+	schemas             map[uuid.UUID]models.SchemaResponse
+	icebergMetadata     map[uuid.UUID]models.DatasetIcebergMetadataBridge
+	quality             map[uuid.UUID]*models.DatasetQualityResponse
+	health              map[string]*models.DatasetHealth
+	lint                map[uuid.UUID]*models.DatasetLintSummary
+	fallbacks           map[uuid.UUID][]string
+	versionConflict     bool
+	branchConflict      bool
+	permissionConflict  bool
+}
+
+func newFakeStore(owner uuid.UUID) *fakeStore {
+	ds := models.Dataset{
+		ID: uuid.New(), Name: "sales", Description: "", Format: "parquet",
+		StoragePath: "s3://bucket/sales", OwnerID: owner, CurrentVersion: 1,
+		Tags: []string{}, ActiveBranch: "main", Metadata: []byte(`{}`), HealthStatus: "unknown",
+		ParentFolderRID: "ri.openfoundry.main.folder.root", FolderPath: "/datasets",
+		ProjectID: "default", ProjectRID: "ri.openfoundry.main.project.default",
+		ResourceVisibility: "private", CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
+	}
+	ds.RID = "ri.foundry.main.dataset." + ds.ID.String()
+	ds.DisplayName = ds.Name
+	ds.Path = "/datasets/" + ds.Name
+	ds.Links = &models.DatasetLinks{Self: "/datasets/" + ds.ID.String(), Preview: "/datasets/" + ds.ID.String(), Lineage: "/lineage?dataset=" + ds.ID.String()}
+	return &fakeStore{datasets: []models.Dataset{ds}, versions: map[uuid.UUID][]models.DatasetVersion{}, branches: map[uuid.UUID][]models.DatasetBranch{}, files: map[uuid.UUID][]models.DatasetFile{}, transactions: map[uuid.UUID]string{}, runtimeTransactions: map[uuid.UUID]models.RuntimeTransaction{}, markings: map[uuid.UUID][]models.EffectiveMarking{}, permissions: map[uuid.UUID][]models.DatasetPermissionEdge{}, lineageLinks: map[uuid.UUID][]models.DatasetLineageLink{}, fileIndex: map[uuid.UUID][]models.DatasetFileIndexEntry{}, stagedFiles: map[uuid.UUID][]models.StageTransactionFile{}, views: map[uuid.UUID][]models.DatasetView{}, viewBacking: map[uuid.UUID][]models.ViewBackingDataset{}, viewPrimaryKeys: map[uuid.UUID][]string{}, schemas: map[uuid.UUID]models.SchemaResponse{}, icebergMetadata: map[uuid.UUID]models.DatasetIcebergMetadataBridge{}, quality: map[uuid.UUID]*models.DatasetQualityResponse{}, health: map[string]*models.DatasetHealth{}, lint: map[uuid.UUID]*models.DatasetLintSummary{}, fallbacks: map[uuid.UUID][]string{}}
+}
+
+func (f *fakeStore) ListDatasets(_ context.Context, ownerID *uuid.UUID, _ int) ([]models.Dataset, error) {
+	out := []models.Dataset{}
+	for _, d := range f.datasets {
+		if d.DeletedAt == nil && (ownerID == nil || d.OwnerID == *ownerID) {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) GetDataset(_ context.Context, id uuid.UUID) (*models.Dataset, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == id && f.datasets[i].DeletedAt == nil {
+			return &f.datasets[i], nil
+		}
+	}
+	return nil, nil
+}
+func (f *fakeStore) GetDatasetIncludingDeleted(_ context.Context, id uuid.UUID) (*models.Dataset, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == id {
+			return &f.datasets[i], nil
+		}
+	}
+	return nil, nil
+}
+func (f *fakeStore) GetDatasetForOwner(_ context.Context, id uuid.UUID, ownerID uuid.UUID) (*models.Dataset, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == id && f.datasets[i].OwnerID == ownerID && f.datasets[i].DeletedAt == nil {
+			return &f.datasets[i], nil
+		}
+	}
+	return nil, nil
+}
+func (f *fakeStore) GetCatalogFacets(_ context.Context) (*models.CatalogFacets, error) {
+	tagCounts := map[string]int64{}
+	ownerCounts := map[uuid.UUID]int64{}
+	for _, d := range f.datasets {
+		ownerCounts[d.OwnerID]++
+		for _, tag := range d.Tags {
+			tagCounts[tag]++
+		}
+	}
+	facets := &models.CatalogFacets{Tags: []models.CatalogTagFacet{}, Owners: []models.CatalogOwnerFacet{}}
+	for tag, count := range tagCounts {
+		facets.Tags = append(facets.Tags, models.CatalogTagFacet{Value: tag, Count: count})
+	}
+	sort.Slice(facets.Tags, func(i, j int) bool {
+		if facets.Tags[i].Count != facets.Tags[j].Count {
+			return facets.Tags[i].Count > facets.Tags[j].Count
+		}
+		return facets.Tags[i].Value < facets.Tags[j].Value
+	})
+	for ownerID, count := range ownerCounts {
+		facets.Owners = append(facets.Owners, models.CatalogOwnerFacet{OwnerID: ownerID, Count: count})
+	}
+	sort.Slice(facets.Owners, func(i, j int) bool {
+		if facets.Owners[i].Count != facets.Owners[j].Count {
+			return facets.Owners[i].Count > facets.Owners[j].Count
+		}
+		return facets.Owners[i].OwnerID.String() < facets.Owners[j].OwnerID.String()
+	})
+	return facets, nil
+}
+func (f *fakeStore) GetInternalDatasetMetadata(ctx context.Context, datasetID uuid.UUID) (*models.InternalDatasetMetadata, error) {
+	d, err := f.GetDataset(ctx, datasetID)
+	if err != nil || d == nil {
+		return nil, err
+	}
+	out := &models.InternalDatasetMetadata{ID: d.ID, RID: d.RID, Name: d.Name, DisplayName: d.DisplayName, Format: d.Format, Markings: []uuid.UUID{}, Tags: d.Tags, CurrentVersion: d.CurrentVersion, ActiveBranch: "main", OwnerID: d.OwnerID, ParentFolderRID: d.ParentFolderRID, FolderPath: d.FolderPath, ProjectID: d.ProjectID, ProjectRID: d.ProjectRID, Path: d.Path, ResourceVisibility: d.ResourceVisibility, Links: d.Links, UpdatedAt: d.UpdatedAt}
+	for _, marking := range f.markings[datasetID] {
+		if marking.Source.Kind == "direct" {
+			out.Markings = append(out.Markings, marking.ID)
+		}
+	}
+	sort.Slice(out.Markings, func(i, j int) bool { return out.Markings[i].String() < out.Markings[j].String() })
+	return out, nil
+}
+func (f *fakeStore) CreateDataset(_ context.Context, body *models.CreateDatasetRequest, ownerID uuid.UUID) (*models.Dataset, error) {
+	id := uuid.New()
+	if body.ID != nil && *body.ID != uuid.Nil {
+		id = *body.ID
+	}
+	name := strings.TrimSpace(body.Name)
+	if name == "" && body.DisplayName != nil {
+		name = strings.TrimSpace(*body.DisplayName)
+	}
+	format := "parquet"
+	if body.Format != nil && *body.Format != "" {
+		format = *body.Format
+	}
+	tags := body.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	description := ""
+	if body.Description != nil {
+		description = *body.Description
+	}
+	metadata := []byte(`{}`)
+	if len(body.Metadata) > 0 {
+		metadata = body.Metadata
+	}
+	health := "unknown"
+	if body.HealthStatus != nil && *body.HealthStatus != "" {
+		health = *body.HealthStatus
+	}
+	visibility := "private"
+	if body.ResourceVisibility != nil && *body.ResourceVisibility != "" {
+		visibility = *body.ResourceVisibility
+	}
+	folderPath := "/datasets"
+	if body.FolderPath != nil && strings.TrimSpace(*body.FolderPath) != "" {
+		folderPath = "/" + strings.Trim(strings.TrimSpace(*body.FolderPath), "/")
+	}
+	d := models.Dataset{
+		ID:                 id,
+		RID:                "ri.foundry.main.dataset." + id.String(),
+		Name:               name,
+		DisplayName:        name,
+		Description:        description,
+		Format:             format,
+		StoragePath:        "bronze/" + id.String(),
+		OwnerID:            ownerID,
+		Tags:               tags,
+		CurrentVersion:     1,
+		ActiveBranch:       "main",
+		Metadata:           metadata,
+		HealthStatus:       health,
+		ParentFolderRID:    "ri.openfoundry.main.folder.root",
+		FolderPath:         folderPath,
+		ProjectID:          "default",
+		ProjectRID:         "ri.openfoundry.main.project.default",
+		Path:               folderPath + "/" + name,
+		ResourceVisibility: visibility,
+		Links:              &models.DatasetLinks{Self: "/datasets/" + id.String(), Preview: "/datasets/" + id.String(), Lineage: "/lineage?dataset=" + id.String()},
+		CreatedAt:          time.Now().UTC(),
+		UpdatedAt:          time.Now().UTC(),
+	}
+	f.datasets = append(f.datasets, d)
+	return &d, nil
+}
+func (f *fakeStore) UpdateDataset(_ context.Context, id uuid.UUID, body *models.UpdateDatasetRequest) (*models.Dataset, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID != id {
+			continue
+		}
+		d := &f.datasets[i]
+		if body.Name != nil {
+			d.Name = *body.Name
+			d.DisplayName = *body.Name
+		}
+		if body.DisplayName != nil {
+			d.Name = *body.DisplayName
+			d.DisplayName = *body.DisplayName
+		}
+		if body.Description != nil {
+			d.Description = *body.Description
+		}
+		if body.Tags != nil {
+			d.Tags = body.Tags
+		}
+		if body.OwnerID != nil {
+			d.OwnerID = *body.OwnerID
+		}
+		if len(body.Metadata) > 0 {
+			d.Metadata = body.Metadata
+		}
+		if body.HealthStatus != nil {
+			d.HealthStatus = *body.HealthStatus
+		}
+		if body.CurrentViewID != nil {
+			d.CurrentViewID = body.CurrentViewID
+		}
+		if body.ParentFolderRID != nil {
+			d.ParentFolderRID = *body.ParentFolderRID
+		}
+		if body.ParentFolderRid != nil {
+			d.ParentFolderRID = *body.ParentFolderRid
+		}
+		if body.FolderPath != nil {
+			d.FolderPath = "/" + strings.Trim(strings.TrimSpace(*body.FolderPath), "/")
+			d.Path = d.FolderPath + "/" + d.Name
+		}
+		if body.ProjectID != nil {
+			d.ProjectID = *body.ProjectID
+		}
+		if body.ProjectRID != nil {
+			d.ProjectRID = *body.ProjectRID
+		}
+		if body.Path != nil {
+			d.Path = *body.Path
+		}
+		if body.ResourceVisibility != nil {
+			d.ResourceVisibility = *body.ResourceVisibility
+		}
+		d.UpdatedAt = time.Now().UTC()
+		copy := *d
+		return &copy, nil
+	}
+	return nil, nil
+}
+func (f *fakeStore) DeleteDataset(_ context.Context, id uuid.UUID) (bool, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == id && f.datasets[i].DeletedAt == nil {
+			now := time.Now().UTC()
+			f.datasets[i].DeletedAt = &now
+			f.datasets[i].UpdatedAt = now
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (f *fakeStore) RestoreDataset(_ context.Context, id uuid.UUID) (*models.Dataset, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == id {
+			f.datasets[i].DeletedAt = nil
+			f.datasets[i].UpdatedAt = time.Now().UTC()
+			copy := f.datasets[i]
+			return &copy, nil
+		}
+	}
+	return nil, nil
+}
+func (f *fakeStore) HardDeleteDataset(_ context.Context, id uuid.UUID) (bool, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == id {
+			f.datasets = append(f.datasets[:i], f.datasets[i+1:]...)
+			return true, nil
+		}
+	}
+	return false, nil
+}
+func (f *fakeStore) ListVersions(_ context.Context, datasetID uuid.UUID) ([]models.DatasetVersion, error) {
+	return f.versions[datasetID], nil
+}
+func (f *fakeStore) GetVersion(_ context.Context, datasetID uuid.UUID, version int32) (*models.DatasetVersion, error) {
+	for i := range f.versions[datasetID] {
+		if f.versions[datasetID][i].Version == version {
+			return &f.versions[datasetID][i], nil
+		}
+	}
+	return nil, nil
+}
+func (f *fakeStore) CreateVersion(_ context.Context, datasetID uuid.UUID, body *models.CreateDatasetVersionRequest) (*models.DatasetVersion, error) {
+	if f.versionConflict {
+		return nil, repo.ErrConflict
+	}
+	version := int32(len(f.versions[datasetID]) + 1)
+	if body.Version != nil {
+		version = *body.Version
+	}
+	v := models.DatasetVersion{ID: uuid.New(), DatasetID: datasetID, Version: version, Message: body.Message, SizeBytes: body.SizeBytes, RowCount: body.RowCount, StoragePath: body.StoragePath, CreatedAt: time.Now().UTC()}
+	f.versions[datasetID] = append([]models.DatasetVersion{v}, f.versions[datasetID]...)
+	return &v, nil
+}
+func (f *fakeStore) EnsureDefaultBranch(_ context.Context, dataset *models.Dataset) error {
+	if len(f.branches[dataset.ID]) == 0 {
+		name := strings.TrimSpace(dataset.ActiveBranch)
+		if name == "" {
+			name = "main"
+		}
+		b := models.DatasetBranch{ID: uuid.New(), RID: "ri.foundry.main.branch." + uuid.NewString(), DatasetID: dataset.ID, DatasetRID: "ri.foundry.main.dataset." + dataset.ID.String(), Name: name, Labels: []byte(`{}`), FallbackChain: []string{}, Version: dataset.CurrentVersion, BaseVersion: dataset.CurrentVersion, Description: "Default branch", IsDefault: true, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}
+		f.branches[dataset.ID] = append(f.branches[dataset.ID], b)
+	}
+	return nil
+}
+func (f *fakeStore) ListBranches(_ context.Context, datasetID uuid.UUID) ([]models.DatasetBranch, error) {
+	return f.branches[datasetID], nil
+}
+func (f *fakeStore) GetBranch(_ context.Context, datasetID uuid.UUID, name string) (*models.DatasetBranch, error) {
+	for i := range f.branches[datasetID] {
+		if f.branches[datasetID][i].Name == name {
+			return &f.branches[datasetID][i], nil
+		}
+	}
+	return nil, nil
+}
+func (f *fakeStore) CreateBranch(_ context.Context, dataset *models.Dataset, body *models.CreateDatasetBranchRequest) (*models.DatasetBranch, error) {
+	if f.branchConflict {
+		return nil, repo.ErrConflict
+	}
+	b := models.DatasetBranch{ID: uuid.New(), RID: "ri.foundry.main.branch." + uuid.NewString(), DatasetID: dataset.ID, DatasetRID: "ri.foundry.main.dataset." + dataset.ID.String(), Name: strings.TrimSpace(body.Name), Labels: []byte(`{}`), FallbackChain: []string{}, Version: dataset.CurrentVersion, BaseVersion: dataset.CurrentVersion, Description: body.Description, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}
+	f.branches[dataset.ID] = append(f.branches[dataset.ID], b)
+	return &b, nil
+}
+
+func (f *fakeStore) ListFiles(_ context.Context, datasetID uuid.UUID, _ string, prefix string) ([]models.DatasetFile, error) {
+	out := []models.DatasetFile{}
+	for _, file := range f.files[datasetID] {
+		if prefix == "" || strings.HasPrefix(file.LogicalPath, prefix) {
+			out = append(out, file)
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) GetFile(_ context.Context, datasetID uuid.UUID, fileID uuid.UUID) (*models.DatasetFile, error) {
+	for i := range f.files[datasetID] {
+		if f.files[datasetID][i].ID == fileID {
+			return &f.files[datasetID][i], nil
+		}
+	}
+	return nil, nil
+}
+
+func (f *fakeStore) StorageDetails(_ context.Context, datasetID uuid.UUID, fsID string, driver string, baseDir string, ttlSeconds uint64) (*models.StorageDetailsOut, error) {
+	out := &models.StorageDetailsOut{FSID: fsID, Driver: driver, BaseDirectory: baseDir, PresignTTLSeconds: ttlSeconds}
+	for _, file := range f.files[datasetID] {
+		if file.DeletedAt == nil {
+			out.TotalActiveFiles++
+			out.TotalActiveBytes += file.SizeBytes
+		} else {
+			out.TotalDeletedFiles++
+			out.TotalDeletedBytes += file.SizeBytes
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) GetTransactionStatus(_ context.Context, _ uuid.UUID, transactionID uuid.UUID) (string, bool, error) {
+	status, ok := f.transactions[transactionID]
+	return status, ok, nil
+}
+
+func (f *fakeStore) ResolveDatasetID(_ context.Context, raw string) (uuid.UUID, error) {
+	if id, err := uuid.Parse(raw); err == nil {
+		for _, d := range f.datasets {
+			if d.ID == id && d.DeletedAt == nil {
+				return id, nil
+			}
+		}
+		return uuid.Nil, repo.ErrNotFound
+	}
+	for _, d := range f.datasets {
+		if (raw == "ri.foundry.main.dataset."+d.ID.String() || raw == d.RID) && d.DeletedAt == nil {
+			return d.ID, nil
+		}
+	}
+	return uuid.Nil, repo.ErrNotFound
+}
+
+func (f *fakeStore) ResolveDatasetIDIncludingDeleted(_ context.Context, raw string) (uuid.UUID, error) {
+	if id, err := uuid.Parse(raw); err == nil {
+		for _, d := range f.datasets {
+			if d.ID == id {
+				return id, nil
+			}
+		}
+		return uuid.Nil, repo.ErrNotFound
+	}
+	for _, d := range f.datasets {
+		if raw == "ri.foundry.main.dataset."+d.ID.String() || raw == d.RID {
+			return d.ID, nil
+		}
+	}
+	return uuid.Nil, repo.ErrNotFound
+}
+
+func (f *fakeStore) DatasetExists(_ context.Context, datasetID uuid.UUID) (bool, error) {
+	for _, d := range f.datasets {
+		if d.ID == datasetID && d.DeletedAt == nil {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) DatasetViewBelongsToDataset(_ context.Context, _ uuid.UUID, _ uuid.UUID) (bool, error) {
+	return false, nil
+}
+
+func (f *fakeStore) GetCatalogDataset(_ context.Context, datasetID uuid.UUID) (*models.CatalogDataset, error) {
+	d, err := f.GetDataset(context.Background(), datasetID)
+	if err != nil || d == nil {
+		return nil, err
+	}
+	return &models.CatalogDataset{ID: d.ID, RID: d.RID, Name: d.Name, DisplayName: d.DisplayName, Description: d.Description, Format: d.Format, StoragePath: d.StoragePath, SizeBytes: d.SizeBytes, RowCount: d.RowCount, OwnerID: d.OwnerID, Tags: d.Tags, CurrentVersion: d.CurrentVersion, ActiveBranch: "main", Metadata: []byte(`{}`), HealthStatus: "unknown", ParentFolderRID: d.ParentFolderRID, FolderPath: d.FolderPath, ProjectID: d.ProjectID, ProjectRID: d.ProjectRID, Path: d.Path, ResourceVisibility: d.ResourceVisibility, DeletedAt: d.DeletedAt, Links: d.Links, CreatedAt: d.CreatedAt, UpdatedAt: d.UpdatedAt}, nil
+}
+
+func (f *fakeStore) GetDatasetRichModel(ctx context.Context, datasetID uuid.UUID) (*models.DatasetRichModel, error) {
+	cat, err := f.GetCatalogDataset(ctx, datasetID)
+	if err != nil || cat == nil {
+		return nil, err
+	}
+	d := models.Dataset{ID: cat.ID, RID: cat.RID, Name: cat.Name, DisplayName: cat.DisplayName, Description: cat.Description, Format: cat.Format, StoragePath: cat.StoragePath, SizeBytes: cat.SizeBytes, RowCount: cat.RowCount, OwnerID: cat.OwnerID, Tags: cat.Tags, CurrentVersion: cat.CurrentVersion, ActiveBranch: cat.ActiveBranch, Metadata: cat.Metadata, HealthStatus: cat.HealthStatus, CurrentViewID: cat.CurrentViewID, ParentFolderRID: cat.ParentFolderRID, FolderPath: cat.FolderPath, ProjectID: cat.ProjectID, ProjectRID: cat.ProjectRID, Path: cat.Path, ResourceVisibility: cat.ResourceVisibility, DeletedAt: cat.DeletedAt, Links: cat.Links, CreatedAt: cat.CreatedAt, UpdatedAt: cat.UpdatedAt}
+	return &models.DatasetRichModel{Dataset: d, Files: f.fileIndex[datasetID], Branches: f.branches[datasetID], Versions: f.versions[datasetID], Health: models.DatasetHealthSummary{Status: cat.HealthStatus}, Markings: f.markings[datasetID], Permissions: f.permissions[datasetID], LineageLinks: f.lineageLinks[datasetID]}, nil
+}
+
+func (f *fakeStore) PatchDatasetMetadata(_ context.Context, datasetID uuid.UUID, body *models.DatasetMetadataPatch) (*models.CatalogDataset, error) {
+	for i := range f.datasets {
+		if f.datasets[i].ID == datasetID {
+			if body.Name != nil {
+				f.datasets[i].Name = *body.Name
+				f.datasets[i].DisplayName = *body.Name
+			}
+			if body.DisplayName != nil {
+				f.datasets[i].Name = *body.DisplayName
+				f.datasets[i].DisplayName = *body.DisplayName
+			}
+			if body.Description != nil {
+				f.datasets[i].Description = *body.Description
+			}
+			if body.Format != nil {
+				f.datasets[i].Format = *body.Format
+			}
+			if body.Tags != nil {
+				f.datasets[i].Tags = body.Tags
+			}
+			if body.ParentFolderRID != nil {
+				f.datasets[i].ParentFolderRID = *body.ParentFolderRID
+			}
+			if body.FolderPath != nil {
+				f.datasets[i].FolderPath = "/" + strings.Trim(strings.TrimSpace(*body.FolderPath), "/")
+				f.datasets[i].Path = f.datasets[i].FolderPath + "/" + f.datasets[i].Name
+			}
+			if body.ProjectID != nil {
+				f.datasets[i].ProjectID = *body.ProjectID
+			}
+			if body.ProjectRID != nil {
+				f.datasets[i].ProjectRID = *body.ProjectRID
+			}
+			if body.Path != nil {
+				f.datasets[i].Path = *body.Path
+			}
+			if body.ResourceVisibility != nil {
+				f.datasets[i].ResourceVisibility = *body.ResourceVisibility
+			}
+			return f.GetCatalogDataset(context.Background(), datasetID)
+		}
+	}
+	return nil, repo.ErrNotFound
+}
+
+func (f *fakeStore) ListDatasetMarkings(_ context.Context, datasetID uuid.UUID) ([]models.EffectiveMarking, error) {
+	return f.markings[datasetID], nil
+}
+func (f *fakeStore) ReplaceDatasetMarkings(_ context.Context, datasetID uuid.UUID, markings []uuid.UUID, _ uuid.UUID) error {
+	out := []models.EffectiveMarking{}
+	for _, id := range markings {
+		out = append(out, models.EffectiveMarking{ID: id, Source: models.MarkingReason{Kind: "direct"}})
+	}
+	f.markings[datasetID] = out
+	return nil
+}
+func (f *fakeStore) ListDatasetPermissions(_ context.Context, datasetID uuid.UUID) ([]models.DatasetPermissionEdge, error) {
+	return f.permissions[datasetID], nil
+}
+func (f *fakeStore) ReplaceDatasetPermissions(_ context.Context, datasetID uuid.UUID, permissions []models.PutDatasetPermissionEdge) error {
+	if f.permissionConflict {
+		return repo.ErrConflict
+	}
+	out := []models.DatasetPermissionEdge{}
+	for _, p := range permissions {
+		source := "direct"
+		if p.Source != nil {
+			source = *p.Source
+		}
+		out = append(out, models.DatasetPermissionEdge{ID: uuid.New(), DatasetID: datasetID, PrincipalKind: p.PrincipalKind, PrincipalID: p.PrincipalID, Role: p.Role, Actions: p.Actions, Source: source, InheritedFrom: p.InheritedFrom, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
+	}
+	f.permissions[datasetID] = out
+	return nil
+}
+func (f *fakeStore) ListDatasetLineageLinks(_ context.Context, datasetID uuid.UUID) ([]models.DatasetLineageLink, error) {
+	return f.lineageLinks[datasetID], nil
+}
+func (f *fakeStore) ReplaceDatasetLineageLinks(_ context.Context, datasetID uuid.UUID, links []models.PutDatasetLineageLink) error {
+	out := []models.DatasetLineageLink{}
+	for _, l := range links {
+		targetKind := "dataset"
+		if l.TargetKind != nil {
+			targetKind = *l.TargetKind
+		}
+		relationKind := "derives_from"
+		if l.RelationKind != nil {
+			relationKind = *l.RelationKind
+		}
+		out = append(out, models.DatasetLineageLink{ID: uuid.New(), DatasetID: datasetID, Direction: l.Direction, TargetRID: l.TargetRID, TargetKind: targetKind, RelationKind: relationKind, PipelineID: l.PipelineID, WorkflowID: l.WorkflowID, Metadata: l.Metadata, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
+	}
+	f.lineageLinks[datasetID] = out
+	return nil
+}
+func (f *fakeStore) ListDatasetFileIndex(_ context.Context, datasetID uuid.UUID) ([]models.DatasetFileIndexEntry, error) {
+	return f.fileIndex[datasetID], nil
+}
+func (f *fakeStore) ReplaceDatasetFileIndex(_ context.Context, datasetID uuid.UUID, files []models.PutDatasetFileIndexEntry) error {
+	out := []models.DatasetFileIndexEntry{}
+	for _, file := range files {
+		entryType := "file"
+		if file.EntryType != nil {
+			entryType = *file.EntryType
+		}
+		size := int64(0)
+		if file.SizeBytes != nil {
+			size = *file.SizeBytes
+		}
+		out = append(out, models.DatasetFileIndexEntry{ID: uuid.New(), DatasetID: datasetID, Path: file.Path, StoragePath: file.StoragePath, EntryType: entryType, SizeBytes: size, ContentType: file.ContentType, Metadata: file.Metadata, LastModified: file.LastModified, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
+	}
+	f.fileIndex[datasetID] = out
+	return nil
+}
+
+func (f *fakeStore) ListActiveRuntimeBranches(_ context.Context, datasetID uuid.UUID) ([]models.RuntimeBranch, error) {
+	out := []models.RuntimeBranch{}
+	for _, b := range f.branches[datasetID] {
+		out = append(out, models.RuntimeBranch{ID: b.ID, RID: b.RID, DatasetID: b.DatasetID, DatasetRID: b.DatasetRID, Name: b.Name, ParentBranchID: b.ParentBranchID, HeadTransactionID: b.HeadTransactionID, CreatedFromTransactionID: b.CreatedFromTransactionID, LastActivityAt: b.LastActivityAt, Labels: b.Labels, FallbackChain: b.FallbackChain, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt})
+	}
+	return out, nil
+}
+func (f *fakeStore) CreateRuntimeBranch(_ context.Context, datasetID uuid.UUID, body *models.CreateBranchBody, _ uuid.UUID) (*models.RuntimeBranch, error) {
+	if f.branchConflict {
+		return nil, repo.ErrConflict
+	}
+	for _, existing := range f.branches[datasetID] {
+		if existing.Name == strings.TrimSpace(body.Name) {
+			return nil, repo.ErrConflict
+		}
+	}
+	b := models.DatasetBranch{ID: uuid.New(), RID: "ri.foundry.main.branch." + uuid.NewString(), DatasetID: datasetID, DatasetRID: "ri.foundry.main.dataset." + datasetID.String(), Name: strings.TrimSpace(body.Name), Labels: []byte(`{}`), FallbackChain: body.FallbackChain, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}
+	if body.Source != nil && body.Source.FromTransactionRID != nil {
+		txnID, err := uuid.Parse(strings.TrimPrefix(strings.TrimSpace(*body.Source.FromTransactionRID), "ri.foundry.main.transaction."))
+		if err != nil {
+			return nil, repo.ErrValidation
+		}
+		tx, ok := f.runtimeTransactions[txnID]
+		if !ok || tx.DatasetID != datasetID {
+			return nil, repo.ErrNotFound
+		}
+		if tx.Status != models.TransactionStatusCommitted {
+			return nil, repo.ErrValidation
+		}
+		b.ParentBranchID = &tx.BranchID
+		b.HeadTransactionID = &txnID
+		b.CreatedFromTransactionID = &txnID
+		if len(b.FallbackChain) == 0 {
+			b.FallbackChain = []string{tx.BranchName}
+		}
+	}
+	if body.ParentBranch != nil {
+		for _, p := range f.branches[datasetID] {
+			if p.Name == *body.ParentBranch {
+				b.ParentBranchID = &p.ID
+				b.HeadTransactionID = p.HeadTransactionID
+				if len(b.FallbackChain) == 0 {
+					b.FallbackChain = []string{p.Name}
+				}
+			}
+		}
+	}
+	f.branches[datasetID] = append(f.branches[datasetID], b)
+	return &models.RuntimeBranch{ID: b.ID, RID: b.RID, DatasetID: b.DatasetID, DatasetRID: b.DatasetRID, Name: b.Name, ParentBranchID: b.ParentBranchID, HeadTransactionID: b.HeadTransactionID, CreatedFromTransactionID: b.CreatedFromTransactionID, Labels: b.Labels, FallbackChain: b.FallbackChain, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt, LastActivityAt: b.LastActivityAt}, nil
+}
+func (f *fakeStore) GetRuntimeBranch(_ context.Context, datasetID uuid.UUID, branch string) (*models.RuntimeBranch, error) {
+	for _, b := range f.branches[datasetID] {
+		if b.Name == branch {
+			return &models.RuntimeBranch{ID: b.ID, RID: b.RID, DatasetID: b.DatasetID, DatasetRID: b.DatasetRID, Name: b.Name, ParentBranchID: b.ParentBranchID, HeadTransactionID: b.HeadTransactionID, CreatedFromTransactionID: b.CreatedFromTransactionID, LastActivityAt: b.LastActivityAt, Labels: b.Labels, FallbackChain: b.FallbackChain, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt}, nil
+		}
+	}
+	return nil, repo.ErrNotFound
+}
+func (f *fakeStore) PreviewDeleteBranch(_ context.Context, datasetID uuid.UUID, branch string) (*models.BranchDeletePreview, error) {
+	b, err := f.GetRuntimeBranch(context.Background(), datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	return &models.BranchDeletePreview{Branch: b.Name, BranchRID: b.RID, TransactionsPreserved: true, ChildrenToReparent: []models.BranchDeleteChildReparent{}}, nil
+}
+func (f *fakeStore) DeleteRuntimeBranch(_ context.Context, datasetID uuid.UUID, branch string) (*models.BranchDeleteResponse, error) {
+	for i := range f.branches[datasetID] {
+		b := f.branches[datasetID][i]
+		if b.Name != branch {
+			continue
+		}
+		if b.ParentBranchID == nil || b.IsDefault {
+			return nil, repo.ErrPreconditionFailed
+		}
+		f.branches[datasetID] = append(f.branches[datasetID][:i], f.branches[datasetID][i+1:]...)
+		return &models.BranchDeleteResponse{Branch: b.Name, BranchRID: b.RID, Reparented: []models.BranchDeleteChildReparent{}}, nil
+	}
+	return nil, repo.ErrNotFound
+}
+func (f *fakeStore) ReparentRuntimeBranch(_ context.Context, datasetID uuid.UUID, branch string, newParent *string) (*models.RuntimeBranch, error) {
+	b, err := f.GetRuntimeBranch(context.Background(), datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if newParent != nil {
+		p, err := f.GetRuntimeBranch(context.Background(), datasetID, *newParent)
+		if err != nil {
+			return nil, err
+		}
+		b.ParentBranchID = &p.ID
+	}
+	return b, nil
+}
+func (f *fakeStore) BranchAncestry(_ context.Context, datasetID uuid.UUID, branch string) ([]models.RuntimeBranch, error) {
+	current, err := f.GetRuntimeBranch(context.Background(), datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	chain := []models.RuntimeBranch{}
+	for current != nil {
+		chain = append(chain, *current)
+		if current.ParentBranchID == nil {
+			break
+		}
+		var next *models.RuntimeBranch
+		for _, b := range f.branches[datasetID] {
+			if b.ID == *current.ParentBranchID {
+				copy := models.RuntimeBranch{ID: b.ID, RID: b.RID, DatasetID: b.DatasetID, DatasetRID: b.DatasetRID, Name: b.Name, ParentBranchID: b.ParentBranchID, HeadTransactionID: b.HeadTransactionID, CreatedFromTransactionID: b.CreatedFromTransactionID, LastActivityAt: b.LastActivityAt, Labels: b.Labels, FallbackChain: b.FallbackChain, CreatedAt: b.CreatedAt, UpdatedAt: b.UpdatedAt}
+				next = &copy
+				break
+			}
+		}
+		current = next
+	}
+	return chain, nil
+}
+func (f *fakeStore) UpdateBranchRetention(_ context.Context, datasetID uuid.UUID, branch string, _ models.RetentionPolicy, _ *int32) (*models.RuntimeBranch, error) {
+	return f.GetRuntimeBranch(context.Background(), datasetID, branch)
+}
+func (f *fakeStore) RestoreBranch(_ context.Context, datasetID uuid.UUID, branch string) (*models.RuntimeBranch, error) {
+	return f.GetRuntimeBranch(context.Background(), datasetID, branch)
+}
+func (f *fakeStore) ListBranchMarkings(_ context.Context, branchID uuid.UUID) ([]models.BranchMarking, error) {
+	return []models.BranchMarking{{BranchID: branchID, MarkingID: uuid.New(), Source: "EXPLICIT"}}, nil
+}
+func (f *fakeStore) CompareBranches(_ context.Context, _ uuid.UUID, base string, compare string) (*models.BranchCompareResponse, error) {
+	return &models.BranchCompareResponse{BaseBranch: base, CompareBranch: compare, AOnlyTransactions: []models.TransactionSummary{}, BOnlyTransactions: []models.TransactionSummary{}, ConflictingFiles: []models.ConflictingFile{}}, nil
+}
+func (f *fakeStore) RollbackBranch(_ context.Context, _ uuid.UUID, branch string, _ *models.RollbackBody, _ uuid.UUID) (map[string]any, error) {
+	return map[string]any{"view": map[string]any{"branch": branch}}, nil
+}
+func (f *fakeStore) ForceSnapshotOnNextBuild(_ context.Context, datasetID uuid.UUID, branch string, body *models.ForceSnapshotBody, actor uuid.UUID) (*models.RuntimeBranch, error) {
+	for i := range f.branches[datasetID] {
+		if f.branches[datasetID][i].Name != branch {
+			continue
+		}
+		labels := map[string]any{}
+		if len(f.branches[datasetID][i].Labels) > 0 {
+			_ = json.Unmarshal(f.branches[datasetID][i].Labels, &labels)
+		}
+		labels["force_snapshot_on_next_build"] = true
+		labels["force_snapshot_requested_by"] = actor.String()
+		if body != nil && body.Summary != nil {
+			labels["force_snapshot_summary"] = *body.Summary
+		}
+		raw, _ := json.Marshal(labels)
+		f.branches[datasetID][i].Labels = raw
+		return f.GetRuntimeBranch(context.Background(), datasetID, branch)
+	}
+	return nil, repo.ErrNotFound
+}
+func (f *fakeStore) ConsumeForceSnapshotOnNextBuild(_ context.Context, datasetID uuid.UUID, branchID uuid.UUID, transactionID uuid.UUID) error {
+	for i := range f.branches[datasetID] {
+		if f.branches[datasetID][i].ID != branchID {
+			continue
+		}
+		labels := map[string]any{}
+		if len(f.branches[datasetID][i].Labels) > 0 {
+			_ = json.Unmarshal(f.branches[datasetID][i].Labels, &labels)
+		}
+		delete(labels, "force_snapshot_on_next_build")
+		delete(labels, "force_snapshot_requested_by")
+		delete(labels, "force_snapshot_summary")
+		labels["last_forced_snapshot_transaction_id"] = transactionID.String()
+		raw, _ := json.Marshal(labels)
+		f.branches[datasetID][i].Labels = raw
+		return nil
+	}
+	return repo.ErrNotFound
+}
+func (f *fakeStore) ListFallbacks(_ context.Context, branchID uuid.UUID) ([]models.RuntimeFallbackEntry, error) {
+	out := []models.RuntimeFallbackEntry{}
+	for i, name := range f.fallbacks[branchID] {
+		out = append(out, models.RuntimeFallbackEntry{Position: int32(i), FallbackBranchName: name})
+	}
+	return out, nil
+}
+func (f *fakeStore) ReplaceFallbacks(_ context.Context, branchID uuid.UUID, names []string) error {
+	f.fallbacks[branchID] = append([]string{}, names...)
+	return nil
+}
+
+func (f *fakeStore) StartTransaction(_ context.Context, datasetID uuid.UUID, branchID uuid.UUID, branchName string, txType models.TransactionType, summary string, providence models.JSONValue, startedBy uuid.UUID) (*models.RuntimeTransaction, error) {
+	for _, tx := range f.runtimeTransactions {
+		if tx.BranchID == branchID && tx.Status == models.TransactionStatusOpen {
+			return nil, repo.ErrConflict
+		}
+	}
+	id := uuid.New()
+	tx := models.RuntimeTransaction{ID: id, DatasetID: datasetID, BranchID: branchID, BranchName: branchName, TxType: txType, Status: models.TransactionStatusOpen, Summary: summary, Metadata: []byte(`{}`), Providence: providence, StartedBy: &startedBy, StartedAt: time.Now().UTC()}
+	if len(tx.Providence) == 0 {
+		tx.Providence = []byte(`{}`)
+	}
+	f.runtimeTransactions[id] = tx
+	f.transactions[id] = string(tx.Status)
+	for datasetIdx := range f.branches[datasetID] {
+		if f.branches[datasetID][datasetIdx].ID == branchID {
+			f.branches[datasetID][datasetIdx].HeadTransactionID = &id
+		}
+	}
+	return &tx, nil
+}
+
+func (f *fakeStore) StageTransactionFiles(_ context.Context, datasetID uuid.UUID, txnID uuid.UUID, files []models.StageTransactionFile) error {
+	tx, ok := f.runtimeTransactions[txnID]
+	if !ok || tx.DatasetID != datasetID {
+		return repo.ErrNotFound
+	}
+	if tx.Status != models.TransactionStatusOpen {
+		return repo.ErrInvalidTransition
+	}
+	f.stagedFiles[txnID] = append([]models.StageTransactionFile(nil), files...)
+	return nil
+}
+
+func (f *fakeStore) MergeTransactionMetadata(_ context.Context, datasetID uuid.UUID, txnID uuid.UUID, metadata models.JSONValue) error {
+	tx, ok := f.runtimeTransactions[txnID]
+	if !ok || tx.DatasetID != datasetID {
+		return repo.ErrNotFound
+	}
+	if tx.Status != models.TransactionStatusOpen {
+		return repo.ErrInvalidTransition
+	}
+	merged := map[string]any{}
+	_ = json.Unmarshal(tx.Metadata, &merged)
+	patch := map[string]any{}
+	_ = json.Unmarshal(metadata, &patch)
+	for key, value := range patch {
+		merged[key] = value
+	}
+	raw, _ := json.Marshal(merged)
+	tx.Metadata = raw
+	f.runtimeTransactions[txnID] = tx
+	return nil
+}
+
+func (f *fakeStore) GetRuntimeTransaction(_ context.Context, datasetID uuid.UUID, txnID uuid.UUID) (*models.RuntimeTransaction, error) {
+	tx, ok := f.runtimeTransactions[txnID]
+	if !ok {
+		return nil, nil
+	}
+	if tx.DatasetID != datasetID {
+		return nil, nil
+	}
+	return &tx, nil
+}
+
+func (f *fakeStore) ListRuntimeTransactions(_ context.Context, datasetID uuid.UUID, branch *string, before *time.Time, limit int) ([]models.RuntimeTransaction, error) {
+	out := []models.RuntimeTransaction{}
+	for _, tx := range f.runtimeTransactions {
+		if tx.DatasetID != datasetID {
+			continue
+		}
+		if branch != nil && tx.BranchName != *branch {
+			continue
+		}
+		if before != nil && !tx.StartedAt.Before(*before) {
+			continue
+		}
+		out = append(out, tx)
+	}
+	return out, nil
+}
+func (f *fakeStore) GetDatasetIncrementalReadiness(_ context.Context, datasetID uuid.UUID, branch string) (*models.DatasetIncrementalReadiness, error) {
+	dataset, err := f.GetDataset(context.Background(), datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if dataset == nil {
+		return nil, repo.ErrNotFound
+	}
+	if strings.TrimSpace(branch) == "" {
+		branch = dataset.ActiveBranch
+	}
+	if strings.TrimSpace(branch) == "" {
+		branch = "main"
+	}
+	rows := []models.RuntimeTransaction{}
+	for _, tx := range f.runtimeTransactions {
+		if tx.DatasetID == datasetID && tx.BranchName == branch && tx.Status == models.TransactionStatusCommitted {
+			rows = append(rows, tx)
+		}
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		left := rows[i].StartedAt
+		if rows[i].CommittedAt != nil {
+			left = *rows[i].CommittedAt
+		}
+		right := rows[j].StartedAt
+		if rows[j].CommittedAt != nil {
+			right = *rows[j].CommittedAt
+		}
+		return left.Before(right)
+	})
+	counts := map[string]int{"SNAPSHOT": 0, "APPEND": 0, "UPDATE": 0, "DELETE": 0}
+	out := &models.DatasetIncrementalReadiness{DatasetID: datasetID, DatasetRID: dataset.RID, Branch: branch, Mode: models.IncrementalModeEmpty, Classification: models.IncrementalModeEmpty, TransactionCounts: counts, TotalCommitted: len(rows), ComputedAt: time.Now().UTC()}
+	if len(rows) == 0 {
+		out.Warnings = []models.IncrementalReadinessWarning{{Code: "no_committed_transactions", Severity: "info", Message: "No committed transactions exist on this branch yet, so incremental readiness cannot be established."}}
+		return out, nil
+	}
+	boundaries := make([]models.IncrementalTransactionBoundary, len(rows))
+	for i, tx := range rows {
+		b := models.IncrementalTransactionBoundary{Index: i, TransactionID: tx.ID, TransactionRID: models.TransactionRID(tx.ID), TxType: tx.TxType, StartedAt: tx.StartedAt, CommittedAt: tx.CommittedAt}
+		boundaries[i] = b
+		counts[string(tx.TxType)]++
+		if tx.TxType == models.TransactionTypeSnapshot {
+			if out.FirstSnapshot == nil {
+				copy := b
+				out.FirstSnapshot = &copy
+			}
+			copy := b
+			out.LatestSnapshot = &copy
+			out.CurrentViewStart = &copy
+		}
+		if tx.TxType == models.TransactionTypeUpdate || tx.TxType == models.TransactionTypeDelete {
+			rid := b.TransactionRID
+			id := tx.ID
+			code := "update_breaks_append_only"
+			if tx.TxType == models.TransactionTypeDelete {
+				code = "delete_breaks_append_only"
+			}
+			out.Warnings = append(out.Warnings, models.IncrementalReadinessWarning{Code: code, Severity: "warning", Message: string(tx.TxType) + " transactions break append-only incremental assumptions.", TransactionID: &id, TransactionRID: &rid})
+		}
+	}
+	if out.CurrentViewStart == nil {
+		out.CurrentViewStart = &boundaries[0]
+	}
+	out.CurrentViewEnd = &boundaries[len(boundaries)-1]
+	out.Mode = fakeIncrementalMode(counts)
+	out.Classification = out.Mode
+	out.AppendOnly = out.Mode == models.IncrementalModeAppendOnly
+	out.IncrementalReady = out.AppendOnly
+	out.ViewBoundaries = []models.IncrementalViewBoundary{{Start: *out.CurrentViewStart, End: *out.CurrentViewEnd, StartReason: "latest_snapshot_or_earliest", TransactionCount: len(rows), Counts: counts, AppendOnly: out.AppendOnly, HasUpdate: counts["UPDATE"] > 0, HasDelete: counts["DELETE"] > 0, HasSnapshot: counts["SNAPSHOT"] > 0}}
+	return out, nil
+}
+
+func (f *fakeStore) GetDatasetIcebergMetadata(_ context.Context, datasetID uuid.UUID) (*models.DatasetIcebergMetadataBridge, error) {
+	if v, ok := f.icebergMetadata[datasetID]; ok {
+		return &v, nil
+	}
+	dataset, err := f.GetDataset(context.Background(), datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if dataset == nil {
+		return nil, repo.ErrNotFound
+	}
+	if !strings.Contains(strings.ToLower(dataset.Format), "iceberg") && !strings.Contains(strings.ToLower(dataset.RID), "iceberg") {
+		return nil, repo.ErrNotFound
+	}
+	out := fakeIcebergBridge(*dataset)
+	return &out, nil
+}
+
+func (f *fakeStore) PutDatasetIcebergMetadata(_ context.Context, datasetID uuid.UUID, body *models.PutDatasetIcebergMetadataRequest) (*models.DatasetIcebergMetadataBridge, error) {
+	dataset, err := f.GetDataset(context.Background(), datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if dataset == nil {
+		return nil, repo.ErrNotFound
+	}
+	formatVersion := 2
+	if body != nil && body.FormatVersion != nil {
+		formatVersion = *body.FormatVersion
+	}
+	if formatVersion != 1 && formatVersion != 2 {
+		return nil, repo.ErrValidation
+	}
+	currentSchema := models.JSONValue([]byte(`{}`))
+	if body != nil && len(body.CurrentSchema) > 0 {
+		currentSchema = body.CurrentSchema
+	} else if body != nil && len(body.Schema) > 0 {
+		currentSchema = body.Schema
+	}
+	if !json.Valid(currentSchema) {
+		return nil, repo.ErrValidation
+	}
+	gaps := fakeIcebergFeatureGaps()
+	if body != nil && body.FeatureGaps != nil {
+		gaps = body.FeatureGaps
+	}
+	out := fakeIcebergBridge(*dataset)
+	if body != nil {
+		out.TableRID = body.TableRID
+		out.Namespace = body.Namespace
+		out.TableName = body.TableName
+		out.TableUUID = body.TableUUID
+		out.FormatVersion = formatVersion
+		out.CurrentIcebergSnapshotID = body.CurrentIcebergSnapshotID
+		out.CurrentSchema = currentSchema
+		out.BranchSchemaBehavior = body.BranchSchemaBehavior
+		if out.BranchSchemaBehavior == "" {
+			out.BranchSchemaBehavior = "shared"
+		}
+		out.MetadataPointer = models.IcebergMetadataPointer{Current: body.CurrentMetadataLocation, Previous: body.PreviousMetadataLocation}
+		out.Operations.LastOperation = body.LastOperation
+		out.Operations.LastOperationAt = body.LastOperationAt
+		if body.ReplaceSnapshotCount != nil {
+			out.Operations.ReplaceSnapshotCount = *body.ReplaceSnapshotCount
+		}
+		if body.CompactionCount != nil {
+			out.Operations.CompactionCount = *body.CompactionCount
+		}
+		if len(body.Metadata) > 0 {
+			out.Metadata = body.Metadata
+		}
+	}
+	out.FeatureGaps = gaps
+	out.Limitations = []string{}
+	for _, gap := range gaps {
+		out.Limitations = append(out.Limitations, gap.Message)
+	}
+	out.UpdatedAt = time.Now().UTC()
+	f.icebergMetadata[datasetID] = out
+	return &out, nil
+}
+
+func fakeIcebergBridge(dataset models.Dataset) models.DatasetIcebergMetadataBridge {
+	return models.DatasetIcebergMetadataBridge{
+		DatasetID:            dataset.ID,
+		DatasetRID:           dataset.RID,
+		FormatVersion:        2,
+		BranchSchemaBehavior: "shared",
+		CurrentSchema:        []byte(`{}`),
+		FeatureGaps:          fakeIcebergFeatureGaps(),
+		Limitations:          []string{"Restricted views over Iceberg-backed datasets are not yet fully modeled."},
+		Metadata:             []byte(`{}`),
+		UpdatedAt:            time.Now().UTC(),
+	}
+}
+
+func fakeIcebergFeatureGaps() []models.IcebergFeatureGap {
+	return []models.IcebergFeatureGap{{Code: "restricted_views", Severity: "info", Message: "Restricted views over Iceberg-backed datasets are not yet fully modeled."}}
+}
+
+func fakeIncrementalMode(counts map[string]int) string {
+	switch {
+	case counts["UPDATE"] > 0 && counts["DELETE"] > 0:
+		return models.IncrementalModeMixed
+	case counts["UPDATE"] > 0:
+		return models.IncrementalModeUpdateBearing
+	case counts["DELETE"] > 0:
+		return models.IncrementalModeDeleteBearing
+	case counts["SNAPSHOT"] > 1 || (counts["SNAPSHOT"] == 1 && counts["APPEND"] == 0):
+		return models.IncrementalModeSnapshotBased
+	case counts["APPEND"] > 0:
+		return models.IncrementalModeAppendOnly
+	default:
+		return models.IncrementalModeEmpty
+	}
+}
+
+func (f *fakeStore) CommitTransaction(_ context.Context, datasetID uuid.UUID, txnID uuid.UUID) error {
+	tx, ok := f.runtimeTransactions[txnID]
+	if !ok || tx.DatasetID != datasetID {
+		return repo.ErrNotFound
+	}
+	if tx.Status != models.TransactionStatusOpen {
+		return repo.ErrInvalidTransition
+	}
+	now := time.Now().UTC()
+	tx.Status = models.TransactionStatusCommitted
+	tx.CommittedAt = &now
+	f.runtimeTransactions[txnID] = tx
+	f.transactions[txnID] = string(tx.Status)
+	for i := range f.branches[datasetID] {
+		if f.branches[datasetID][i].ID == tx.BranchID {
+			f.branches[datasetID][i].HeadTransactionID = &txnID
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) AbortTransaction(_ context.Context, datasetID uuid.UUID, txnID uuid.UUID) error {
+	tx, ok := f.runtimeTransactions[txnID]
+	if !ok || tx.DatasetID != datasetID {
+		return repo.ErrNotFound
+	}
+	if tx.Status != models.TransactionStatusOpen {
+		return repo.ErrInvalidTransition
+	}
+	now := time.Now().UTC()
+	tx.Status = models.TransactionStatusAborted
+	tx.AbortedAt = &now
+	f.runtimeTransactions[txnID] = tx
+	f.transactions[txnID] = string(tx.Status)
+	var latest *uuid.UUID
+	var latestAt time.Time
+	for _, candidate := range f.runtimeTransactions {
+		if candidate.DatasetID != datasetID || candidate.BranchID != tx.BranchID || candidate.Status == models.TransactionStatusAborted {
+			continue
+		}
+		when := candidate.StartedAt
+		if candidate.CommittedAt != nil {
+			when = *candidate.CommittedAt
+		}
+		if latest == nil || when.After(latestAt) {
+			id := candidate.ID
+			latest = &id
+			latestAt = when
+		}
+	}
+	for i := range f.branches[datasetID] {
+		if f.branches[datasetID][i].ID == tx.BranchID {
+			f.branches[datasetID][i].HeadTransactionID = latest
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) ListViews(_ context.Context, datasetID uuid.UUID) ([]models.DatasetView, error) {
+	return f.views[datasetID], nil
+}
+func (f *fakeStore) CreateView(_ context.Context, datasetID uuid.UUID, body *models.CreateDatasetViewRequest) (*models.DatasetView, error) {
+	kind := models.DatasetViewKindMaterialized
+	if strings.EqualFold(body.Kind, models.DatasetViewKindLogical) || strings.EqualFold(body.Kind, "logical_view") || len(body.BackingDatasets) > 0 {
+		kind = models.DatasetViewKindLogical
+	}
+	v := models.DatasetView{ID: uuid.New(), DatasetID: datasetID, Name: body.Name, Description: derefString(body.Description), SQLText: body.SQL, Kind: kind, SourceBranch: body.SourceBranch, SourceVersion: body.SourceVersion, Format: "parquet", CurrentVersion: 1, SchemaFields: []byte(`[]`), CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	if kind == models.DatasetViewKindLogical {
+		v.Materialized = false
+		v.RefreshOnSourceUpdate = true
+		v.AutoRebuild = true
+		v.TransformInputOnly = true
+		v.Format = "logical_view"
+	} else {
+		v.Materialized = true
+	}
+	if body.Materialized != nil {
+		v.Materialized = *body.Materialized
+	}
+	if body.RefreshOnSourceUpdate != nil {
+		v.RefreshOnSourceUpdate = *body.RefreshOnSourceUpdate
+	}
+	if body.AutoRebuild != nil {
+		v.AutoRebuild = *body.AutoRebuild
+	}
+	if len(body.PrimaryKey) > 0 {
+		v.PrimaryKey = append([]string(nil), body.PrimaryKey...)
+		f.viewPrimaryKeys[v.ID] = append([]string(nil), body.PrimaryKey...)
+	}
+	f.views[datasetID] = append(f.views[datasetID], v)
+	return &v, nil
+}
+func derefString(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
+}
+func (f *fakeStore) GetDatasetView(_ context.Context, datasetID uuid.UUID, viewOrName string) (*models.DatasetView, error) {
+	for i := range f.views[datasetID] {
+		if f.views[datasetID][i].Name == viewOrName || f.views[datasetID][i].ID.String() == viewOrName {
+			return &f.views[datasetID][i], nil
+		}
+	}
+	return nil, repo.ErrNotFound
+}
+func (f *fakeStore) RefreshDatasetView(ctx context.Context, datasetID uuid.UUID, viewOrName string) (*models.DatasetView, error) {
+	v, err := f.GetDatasetView(ctx, datasetID, viewOrName)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	v.LastRefreshedAt = &now
+	return v, nil
+}
+func (f *fakeStore) GetCurrentView(ctx context.Context, datasetID uuid.UUID, branch string) (*models.ViewOut, error) {
+	if len(f.views[datasetID]) == 0 {
+		_, _ = f.CreateView(ctx, datasetID, &models.CreateDatasetViewRequest{Name: "current", SQL: "select *"})
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		for _, dataset := range f.datasets {
+			if dataset.ID == datasetID && strings.TrimSpace(dataset.ActiveBranch) != "" {
+				branch = strings.TrimSpace(dataset.ActiveBranch)
+				break
+			}
+		}
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	v := f.views[datasetID][0]
+	files := []models.RuntimeViewFile{}
+	for _, file := range f.files[datasetID] {
+		if file.DeletedAt != nil || file.Status == string(models.DatasetFileStatusDeleted) {
+			continue
+		}
+		txnID := file.TransactionID
+		files = append(files, models.RuntimeViewFile{LogicalPath: file.LogicalPath, PhysicalPath: file.PhysicalURI, SizeBytes: file.SizeBytes, IntroducedBy: &txnID})
+	}
+	return &models.ViewOut{ID: v.ID, DatasetID: datasetID, BranchID: uuid.New(), HeadTransactionID: uuid.New(), RequestedBranch: branch, ResolvedBranch: branch, FallbackChain: []string{}, ComputedAt: time.Now().UTC(), FileCount: int32(len(files)), Files: files}, nil
+}
+func (f *fakeStore) GetViewAt(ctx context.Context, datasetID uuid.UUID, branch string, _ *time.Time, _ *uuid.UUID, _ *int32) (*models.ViewOut, error) {
+	return f.GetCurrentView(ctx, datasetID, branch)
+}
+func (f *fakeStore) CompareViews(ctx context.Context, datasetID uuid.UUID, baseBranch string, targetBranch string, _ *uuid.UUID, _ *uuid.UUID) (*models.CompareOut, error) {
+	base, err := f.GetCurrentView(ctx, datasetID, baseBranch)
+	if err != nil {
+		return nil, err
+	}
+	target, err := f.GetCurrentView(ctx, datasetID, targetBranch)
+	if err != nil {
+		return nil, err
+	}
+	return &models.CompareOut{Base: *base, Target: *target, Files: models.FileDiff{Added: []models.RuntimeViewFile{}, Removed: []models.RuntimeViewFile{}, Modified: []models.FileChange{}}}, nil
+}
+func (f *fakeStore) ListViewFiles(_ context.Context, _ uuid.UUID, viewID uuid.UUID) ([]models.RuntimeViewFile, error) {
+	if len(f.viewBacking[viewID]) > 0 {
+		return []models.RuntimeViewFile{}, nil
+	}
+	return []models.RuntimeViewFile{{LogicalPath: "part.parquet", PhysicalPath: "s3://x/part.parquet", SizeBytes: 42}}, nil
+}
+func (f *fakeStore) ListViewBackingDatasets(_ context.Context, datasetID uuid.UUID, viewID uuid.UUID) ([]models.ViewBackingDataset, error) {
+	for _, view := range f.views[datasetID] {
+		if view.ID == viewID {
+			return append([]models.ViewBackingDataset(nil), f.viewBacking[viewID]...), nil
+		}
+	}
+	return nil, repo.ErrNotFound
+}
+func (f *fakeStore) ReplaceViewBackingDatasets(_ context.Context, datasetID uuid.UUID, viewID uuid.UUID, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	if _, err := f.GetDatasetView(context.Background(), datasetID, viewID.String()); err != nil {
+		return nil, err
+	}
+	out := []models.ViewBackingDataset{}
+	for i, input := range backing {
+		item, err := f.resolveBackingInput(input)
+		if err != nil {
+			return nil, err
+		}
+		item.Position = int32(i)
+		now := time.Now().UTC()
+		item.CreatedAt = &now
+		item.UpdatedAt = &now
+		out = append(out, item)
+	}
+	f.viewBacking[viewID] = out
+	f.markViewLogical(datasetID, viewID)
+	return append([]models.ViewBackingDataset(nil), out...), nil
+}
+func (f *fakeStore) AddViewBackingDatasets(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	current, err := f.ListViewBackingDatasets(ctx, datasetID, viewID)
+	if err != nil {
+		return nil, err
+	}
+	for _, input := range backing {
+		item, err := f.resolveBackingInput(input)
+		if err != nil {
+			return nil, err
+		}
+		item.Position = int32(len(current))
+		now := time.Now().UTC()
+		item.CreatedAt = &now
+		item.UpdatedAt = &now
+		current = append(current, item)
+	}
+	f.viewBacking[viewID] = current
+	f.markViewLogical(datasetID, viewID)
+	return append([]models.ViewBackingDataset(nil), current...), nil
+}
+func (f *fakeStore) RemoveViewBackingDatasets(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	current, err := f.ListViewBackingDatasets(ctx, datasetID, viewID)
+	if err != nil {
+		return nil, err
+	}
+	remove := map[string]bool{}
+	for _, input := range backing {
+		item, err := f.resolveBackingInput(input)
+		if err != nil {
+			return nil, err
+		}
+		remove[item.DatasetID.String()+"\x00"+item.Branch] = true
+		remove[item.DatasetID.String()+"\x00"] = true
+	}
+	out := []models.ViewBackingDataset{}
+	for _, item := range current {
+		if remove[item.DatasetID.String()+"\x00"+item.Branch] {
+			continue
+		}
+		item.Position = int32(len(out))
+		out = append(out, item)
+	}
+	f.viewBacking[viewID] = out
+	return append([]models.ViewBackingDataset(nil), out...), nil
+}
+func (f *fakeStore) PutViewPrimaryKey(_ context.Context, datasetID uuid.UUID, viewID uuid.UUID, primaryKey []string) ([]string, error) {
+	if _, err := f.GetDatasetView(context.Background(), datasetID, viewID.String()); err != nil {
+		return nil, err
+	}
+	out := append([]string(nil), primaryKey...)
+	f.viewPrimaryKeys[viewID] = out
+	for i := range f.views[datasetID] {
+		if f.views[datasetID][i].ID == viewID {
+			f.views[datasetID][i].PrimaryKey = out
+			if len(out) > 0 {
+				f.markViewLogical(datasetID, viewID)
+			}
+			break
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) GetViewPrimaryKey(_ context.Context, datasetID uuid.UUID, viewID uuid.UUID) ([]string, error) {
+	if _, err := f.GetDatasetView(context.Background(), datasetID, viewID.String()); err != nil {
+		return nil, err
+	}
+	return append([]string(nil), f.viewPrimaryKeys[viewID]...), nil
+}
+func (f *fakeStore) resolveBackingInput(input models.ViewBackingDatasetInput) (models.ViewBackingDataset, error) {
+	var id uuid.UUID
+	if input.DatasetID != nil {
+		id = *input.DatasetID
+	} else {
+		resolved, err := f.ResolveDatasetID(context.Background(), input.DatasetRID)
+		if err != nil {
+			return models.ViewBackingDataset{}, err
+		}
+		id = resolved
+	}
+	dataset, err := f.GetDataset(context.Background(), id)
+	if err != nil {
+		return models.ViewBackingDataset{}, err
+	}
+	if dataset == nil {
+		return models.ViewBackingDataset{}, repo.ErrNotFound
+	}
+	rid := input.DatasetRID
+	if strings.TrimSpace(rid) == "" {
+		rid = dataset.RID
+	}
+	alias := input.Alias
+	if strings.TrimSpace(alias) == "" {
+		alias = dataset.Name
+	}
+	return models.ViewBackingDataset{DatasetID: id, DatasetRID: rid, Branch: strings.TrimSpace(input.Branch), Alias: alias, SchemaVersionID: input.SchemaVersionID}, nil
+}
+func (f *fakeStore) markViewLogical(datasetID uuid.UUID, viewID uuid.UUID) {
+	for i := range f.views[datasetID] {
+		if f.views[datasetID][i].ID == viewID {
+			f.views[datasetID][i].Kind = models.DatasetViewKindLogical
+			f.views[datasetID][i].Materialized = false
+			f.views[datasetID][i].RefreshOnSourceUpdate = true
+			f.views[datasetID][i].AutoRebuild = true
+			f.views[datasetID][i].TransformInputOnly = true
+			f.views[datasetID][i].BackingDatasets = append([]models.ViewBackingDataset(nil), f.viewBacking[viewID]...)
+		}
+	}
+}
+func (f *fakeStore) GetViewSchema(_ context.Context, viewID uuid.UUID) (*models.SchemaResponse, error) {
+	if s, ok := f.schemas[viewID]; ok {
+		return &s, nil
+	}
+	return nil, nil
+}
+func (f *fakeStore) PutViewSchema(_ context.Context, viewID uuid.UUID, datasetID uuid.UUID, branch *string, schema models.DatasetSchema, contentHash string) (*models.SchemaResponse, error) {
+	schema = models.NormalizeDatasetSchema(schema)
+	s := models.SchemaResponse{ViewID: viewID, DatasetID: datasetID, Branch: branch, Schema: schema, ContentHash: contentHash, CreatedAt: time.Now().UTC()}
+	if old, ok := f.schemas[viewID]; ok && old.ContentHash == contentHash {
+		s.Unchanged = true
+		s.CreatedAt = old.CreatedAt
+	}
+	f.schemas[viewID] = s
+	return &s, nil
+}
+func (f *fakeStore) GetCurrentSchema(ctx context.Context, datasetID uuid.UUID, branch string) (*models.SchemaResponse, error) {
+	view, err := f.GetCurrentView(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if s, ok := f.schemas[view.ID]; ok {
+		return &s, nil
+	}
+	return nil, nil
+}
+func (f *fakeStore) GetDatasetSchema(ctx context.Context, datasetID uuid.UUID, branch string, endTransactionID *uuid.UUID, versionID *string) (*models.FoundryDatasetSchemaResponse, error) {
+	if versionID != nil {
+		for _, schema := range f.schemas {
+			if schema.ContentHash == *versionID {
+				branchName := derefString(schema.Branch)
+				if branchName == "" {
+					branchName = branch
+				}
+				return &models.FoundryDatasetSchemaResponse{BranchName: branchName, EndTransactionRID: "ri.foundry.main.transaction." + uuid.Nil.String(), Schema: models.FoundrySchemaFromDatasetSchema(schema.Schema), VersionID: *versionID}, nil
+			}
+		}
+	}
+	view, err := f.GetCurrentView(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if endTransactionID != nil {
+		view.HeadTransactionID = *endTransactionID
+	}
+	if s, ok := f.schemas[view.ID]; ok {
+		version := s.ContentHash
+		if version == "" {
+			version = uuid.NewString()
+		}
+		branchName := view.ResolvedBranch
+		return &models.FoundryDatasetSchemaResponse{BranchName: branchName, EndTransactionRID: "ri.foundry.main.transaction." + view.HeadTransactionID.String(), Schema: models.FoundrySchemaFromDatasetSchema(s.Schema), VersionID: version}, nil
+	}
+	for _, s := range f.schemas {
+		version := s.ContentHash
+		if version == "" {
+			version = uuid.NewString()
+		}
+		branchName := branch
+		if s.Branch != nil && *s.Branch != "" {
+			branchName = *s.Branch
+		}
+		return &models.FoundryDatasetSchemaResponse{BranchName: branchName, EndTransactionRID: "ri.foundry.main.transaction." + view.HeadTransactionID.String(), Schema: models.FoundrySchemaFromDatasetSchema(s.Schema), VersionID: version}, nil
+	}
+	return nil, repo.ErrNotFound
+}
+func (f *fakeStore) PutDatasetSchema(ctx context.Context, datasetID uuid.UUID, branch string, endTransactionID *uuid.UUID, dataframeReader string, schema models.DatasetSchema) (*models.FoundryDatasetSchemaResponse, error) {
+	view, err := f.GetCurrentView(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if endTransactionID != nil {
+		view.HeadTransactionID = *endTransactionID
+	}
+	schema = models.NormalizeDatasetSchema(schema)
+	raw, _ := models.MarshalJSONValue(schema)
+	version := uuid.NewSHA1(uuid.NameSpaceURL, raw).String()
+	branchName := view.ResolvedBranch
+	s := models.SchemaResponse{ViewID: view.ID, DatasetID: datasetID, Branch: &branchName, Schema: schema, ContentHash: version, CreatedAt: time.Now().UTC()}
+	f.schemas[view.ID] = s
+	return &models.FoundryDatasetSchemaResponse{BranchName: branchName, EndTransactionRID: "ri.foundry.main.transaction." + view.HeadTransactionID.String(), Schema: models.FoundrySchemaFromDatasetSchema(schema), VersionID: version}, nil
+}
+func (f *fakeStore) ListDatasetSchemaHistory(_ context.Context, _ uuid.UUID, branch string, limit int) ([]models.SchemaEvolutionEntry, error) {
+	out := []models.SchemaEvolutionEntry{}
+	for _, s := range f.schemas {
+		branchName := branch
+		if s.Branch != nil && *s.Branch != "" {
+			branchName = *s.Branch
+		}
+		out = append(out, models.SchemaEvolutionEntry{ViewID: s.ViewID, BranchName: branchName, EndTransactionRID: "ri.foundry.main.transaction." + uuid.Nil.String(), VersionID: s.ContentHash, Schema: models.FoundrySchemaFromDatasetSchema(s.Schema), ContentHash: s.ContentHash, Changed: true, CreatedAt: s.CreatedAt})
+		if limit > 0 && len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+func (f *fakeStore) PreviewData(_ context.Context, datasetID uuid.UUID, _ *uuid.UUID, q models.PreviewQuery) (*models.PreviewDataResponse, error) {
+	limit := 100
+	if q.Limit != nil {
+		limit = *q.Limit
+	}
+	offset := 0
+	if q.Offset != nil {
+		offset = *q.Offset
+	}
+	for _, file := range f.fileIndex[datasetID] {
+		var meta struct {
+			PreviewColumns []string             `json:"preview_columns"`
+			PreviewRows    [][]models.JSONValue `json:"preview_rows"`
+		}
+		if err := json.Unmarshal(file.Metadata, &meta); err == nil && len(meta.PreviewRows) > 0 {
+			end := offset + limit
+			if end > len(meta.PreviewRows) {
+				end = len(meta.PreviewRows)
+			}
+			if offset > end {
+				offset = end
+			}
+			return &models.PreviewDataResponse{Columns: meta.PreviewColumns, Rows: meta.PreviewRows[offset:end], Format: "json", Limit: limit, Offset: offset}, nil
+		}
+	}
+	return &models.PreviewDataResponse{Columns: []string{"id"}, Rows: [][]models.JSONValue{}, Format: "json", Limit: limit, Offset: offset}, nil
+}
+func (f *fakeStore) ValidateSchema(_ context.Context, _ uuid.UUID, schema models.DatasetSchema) (*models.ValidateResponse, error) {
+	errs := []string{}
+	for _, field := range schema.Fields {
+		if strings.TrimSpace(field.Name) == "" {
+			errs = append(errs, "field name is required")
+		}
+	}
+	return &models.ValidateResponse{Conforms: len(errs) == 0, Files: []models.FileValidationReport{}, SchemaErrors: errs}, nil
+}
+
+func (f *fakeStore) GetDatasetQuality(_ context.Context, datasetID uuid.UUID) (*models.DatasetQualityResponse, error) {
+	if q := f.quality[datasetID]; q != nil {
+		return q, nil
+	}
+	return &models.DatasetQualityResponse{History: []models.DatasetQualityHistoryEntry{}, Alerts: []models.DatasetQualityAlert{}, Rules: []models.DatasetQualityRule{}}, nil
+}
+func (f *fakeStore) UpsertQualityRule(ctx context.Context, datasetID uuid.UUID, body *models.CreateQualityRuleRequest) (*models.DatasetQualityRule, error) {
+	q, _ := f.GetDatasetQuality(ctx, datasetID)
+	severity := "medium"
+	if body.Severity != nil && *body.Severity != "" {
+		severity = *body.Severity
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	rule := models.DatasetQualityRule{ID: uuid.New(), DatasetID: datasetID, Name: body.Name, RuleType: body.RuleType, Severity: severity, Config: body.Config, Enabled: enabled, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()}
+	q.Rules = append(q.Rules, rule)
+	f.quality[datasetID] = q
+	return &rule, nil
+}
+func (f *fakeStore) UpdateQualityRule(ctx context.Context, datasetID uuid.UUID, ruleID uuid.UUID, body *models.UpdateQualityRuleRequest) error {
+	q, _ := f.GetDatasetQuality(ctx, datasetID)
+	for i := range q.Rules {
+		if q.Rules[i].ID == ruleID {
+			if body.Name != nil {
+				q.Rules[i].Name = *body.Name
+			}
+			if body.Severity != nil {
+				q.Rules[i].Severity = *body.Severity
+			}
+			if body.Enabled != nil {
+				q.Rules[i].Enabled = *body.Enabled
+			}
+			if body.Config != nil {
+				q.Rules[i].Config = body.Config
+			}
+			f.quality[datasetID] = q
+			return nil
+		}
+	}
+	return repo.ErrNotFound
+}
+func (f *fakeStore) DeleteQualityRule(ctx context.Context, datasetID uuid.UUID, ruleID uuid.UUID) error {
+	q, _ := f.GetDatasetQuality(ctx, datasetID)
+	for i := range q.Rules {
+		if q.Rules[i].ID == ruleID {
+			q.Rules = append(q.Rules[:i], q.Rules[i+1:]...)
+			f.quality[datasetID] = q
+			return nil
+		}
+	}
+	return repo.ErrNotFound
+}
+func (f *fakeStore) DatasetLintSummary(_ context.Context, datasetID uuid.UUID) (*models.DatasetLintSummary, error) {
+	if summary := f.lint[datasetID]; summary != nil {
+		return summary, nil
+	}
+	return &models.DatasetLintSummary{}, nil
+}
+func (f *fakeStore) GetDatasetHealth(_ context.Context, datasetRID string) (*models.DatasetHealth, error) {
+	return f.health[datasetRID], nil
+}
+
+func authedReq(method, target, body string, sub uuid.UUID) *http.Request {
+	req := httptest.NewRequest(method, target, strings.NewReader(body))
+	return req.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: sub, Roles: []string{"admin"}}))
+}
+
+func withRouteParam(req *http.Request, key, val string) *http.Request {
+	rctx := chi.RouteContext(req.Context())
+	if rctx == nil {
+		rctx = chi.NewRouteContext()
+	}
+	rctx.URLParams.Add(key, val)
+	return req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+}
+
+func datasetReq(method string, store *fakeStore, owner uuid.UUID, body string) *http.Request {
+	req := authedReq(method, "/datasets/"+store.datasets[0].ID.String(), body, owner)
+	return withRouteParam(req, "id", store.datasets[0].ID.String())
+}
+
+func TestCreateListGetVersion(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("POST", store, owner, `{"version":2,"message":"snapshot","storage_path":"s3://v2","size_bytes":10,"row_count":1}`)
+	rec := httptest.NewRecorder()
+	h.CreateVersion(rec, req)
+	require.Equal(t, 201, rec.Code)
+	var created models.DatasetVersion
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	assert.Equal(t, int32(2), created.Version)
+
+	req = datasetReq("GET", store, owner, "")
+	rec = httptest.NewRecorder()
+	h.ListVersions(rec, req)
+	require.Equal(t, 200, rec.Code)
+	var page models.Page[models.DatasetVersion]
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Len(t, page.Data, 1)
+
+	req = withRouteParam(datasetReq("GET", store, owner, ""), "version", "2")
+	rec = httptest.NewRecorder()
+	h.GetVersion(rec, req)
+	assert.Equal(t, 200, rec.Code)
+}
+
+func TestCreateListGetBranch(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("POST", store, owner, `{"name":"feature","description":"work"}`)
+	rec := httptest.NewRecorder()
+	h.CreateBranch(rec, req)
+	require.Equal(t, 201, rec.Code)
+	var created models.DatasetBranch
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	assert.Equal(t, "feature", created.Name)
+
+	req = datasetReq("GET", store, owner, "")
+	rec = httptest.NewRecorder()
+	h.ListBranches(rec, req)
+	require.Equal(t, 200, rec.Code)
+	var branches []models.DatasetBranch
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &branches))
+	assert.GreaterOrEqual(t, len(branches), 2)
+
+	req = withRouteParam(datasetReq("GET", store, owner, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.GetBranch(rec, req)
+	assert.Equal(t, 200, rec.Code)
+}
+
+func TestBranchNotFound(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := withRouteParam(datasetReq("GET", store, owner, ""), "branch", "missing")
+	rec := httptest.NewRecorder()
+	h.GetBranch(rec, req)
+	assert.Equal(t, 404, rec.Code)
+}
+
+func TestVersionAndBranchConflicts(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	store.versionConflict = true
+	req := datasetReq("POST", store, owner, `{"version":1,"storage_path":"s3://v1"}`)
+	rec := httptest.NewRecorder()
+	h.CreateVersion(rec, req)
+	assert.Equal(t, 409, rec.Code)
+	store.branchConflict = true
+	req = datasetReq("POST", store, owner, `{"name":"feature"}`)
+	rec = httptest.NewRecorder()
+	h.CreateBranch(rec, req)
+	assert.Equal(t, 409, rec.Code)
+}
+
+func TestTenantIsolationForNestedSurfaces(t *testing.T) {
+	owner := uuid.New()
+	intruder := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := datasetReq("GET", store, intruder, "")
+	rec := httptest.NewRecorder()
+	h.ListVersions(rec, req)
+	assert.Equal(t, 404, rec.Code)
+	req = datasetReq("GET", store, intruder, "")
+	rec = httptest.NewRecorder()
+	h.ListBranches(rec, req)
+	assert.Equal(t, 404, rec.Code)
+}
+
+func TestListAndDownloadFiles(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	fileID := uuid.New()
+	txnID := uuid.New()
+	mediaType := "application/parquet"
+	sha := "abc123"
+	rowCount := int64(250)
+	store.files[datasetID] = []models.DatasetFile{{
+		ID: fileID, DatasetID: datasetID, TransactionID: txnID, TransactionRID: "ri.foundry.main.transaction." + txnID.String(), LogicalPath: "daily/part-000.parquet", Path: "daily/part-000.parquet",
+		PhysicalURI: "local:///datasets/sales/daily/part-000.parquet", SizeBytes: 42, MediaType: &mediaType, ContentType: &mediaType, SHA256: &sha, RowCountHint: &rowCount, StorageLocation: []byte(`{"uri":"local:///datasets/sales/daily/part-000.parquet"}`),
+		CreatedAt: time.Now().UTC(), ModifiedAt: time.Now().UTC(), Status: "active",
+	}}
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("test-secret"))
+	audits := []handlers.AuditEvent{}
+	h := &handlers.Handlers{Repo: store, BackingFS: fs, PresignTTL: time.Minute, AuditSink: func(_ context.Context, event handlers.AuditEvent) {
+		audits = append(audits, event)
+	}}
+
+	req := datasetReq("GET", store, owner, "")
+	req.URL.RawQuery = "prefix=daily/"
+	rec := httptest.NewRecorder()
+	h.ListFiles(rec, req)
+	require.Equal(t, 200, rec.Code)
+	var listed models.ListDatasetFilesResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listed))
+	require.Len(t, listed.Files, 1)
+	assert.Equal(t, "daily/part-000.parquet", listed.Files[0].LogicalPath)
+	assert.Equal(t, "daily/part-000.parquet", listed.Data[0].Path)
+	assert.Equal(t, "application/parquet", *listed.Files[0].MediaType)
+	assert.Equal(t, rowCount, *listed.Files[0].RowCountHint)
+
+	req = withRouteParam(datasetReq("GET", store, owner, ""), "file_id", fileID.String())
+	rec = httptest.NewRecorder()
+	h.GetFileMetadata(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var metadata models.DatasetFile
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &metadata))
+	assert.Equal(t, "daily/part-000.parquet", metadata.Path)
+	assert.Equal(t, "ri.foundry.main.transaction."+txnID.String(), metadata.TransactionRID)
+
+	req = datasetReq("GET", store, owner, "")
+	req.URL.RawQuery = "path=daily/part-000.parquet"
+	rec = httptest.NewRecorder()
+	h.GetFileMetadataByPath(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &metadata))
+	assert.Equal(t, fileID, metadata.ID)
+
+	req = withRouteParam(datasetReq("GET", store, owner, ""), "file_id", fileID.String())
+	rec = httptest.NewRecorder()
+	h.DownloadFile(rec, req)
+	require.Equal(t, http.StatusFound, rec.Code)
+	assert.Contains(t, rec.Header().Get("Location"), "http://files.local/v1/_internal/local-fs/datasets/sales/daily/part-000.parquet")
+	assert.Equal(t, "private, max-age=0, must-revalidate", rec.Header().Get("Cache-Control"))
+	require.Len(t, audits, 1)
+	assert.Equal(t, "files.download", audits[0].Action)
+	assert.Equal(t, datasetID.String(), audits[0].DatasetRID)
+	assert.Equal(t, "daily/part-000.parquet", audits[0].Details["logical_path"])
+	assert.Equal(t, uint64(60), audits[0].Details["presign_ttl_seconds"])
+
+	req = datasetReq("GET", store, owner, "")
+	req.URL.RawQuery = "path=daily/part-000.parquet"
+	rec = httptest.NewRecorder()
+	h.DownloadFileContentByPath(rec, req)
+	require.Equal(t, http.StatusFound, rec.Code)
+	assert.Contains(t, rec.Header().Get("Location"), "http://files.local/v1/_internal/local-fs/datasets/sales/daily/part-000.parquet")
+}
+
+func TestDownloadDeletedFileReturnsGone(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	fileID := uuid.New()
+	deletedAt := time.Now().UTC()
+	store.files[datasetID] = []models.DatasetFile{{ID: fileID, DatasetID: datasetID, TransactionID: uuid.New(), LogicalPath: "old.csv", PhysicalURI: "local:///old.csv", DeletedAt: &deletedAt, Status: "deleted"}}
+	h := &handlers.Handlers{Repo: store, BackingFS: storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("test-secret"))}
+
+	req := withRouteParam(datasetReq("GET", store, owner, ""), "file_id", fileID.String())
+	rec := httptest.NewRecorder()
+	h.DownloadFile(rec, req)
+	assert.Equal(t, http.StatusGone, rec.Code)
+}
+
+func TestDownloadFileReportsMachineReadableUnavailableWithoutBackingFS(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	fileID := uuid.New()
+	store.files[datasetID] = []models.DatasetFile{{ID: fileID, DatasetID: datasetID, TransactionID: uuid.New(), LogicalPath: "daily.csv", PhysicalURI: "local:///daily.csv", Status: "active"}}
+	h := &handlers.Handlers{Repo: store}
+
+	req := withRouteParam(datasetReq("GET", store, owner, ""), "file_id", fileID.String())
+	rec := httptest.NewRecorder()
+	h.DownloadFile(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assertJSONErrorCode(t, rec, "backing_filesystem_unavailable")
+}
+
+func TestCreateFileUploadURL(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	txnID := uuid.New()
+	store.transactions[txnID] = "OPEN"
+	audits := []handlers.AuditEvent{}
+	h := &handlers.Handlers{Repo: store, BackingFS: storageabstraction.NewLocalBackingFS("http://files.local", "dataset-root", []byte("secret")), PresignTTL: time.Minute, AuditSink: func(_ context.Context, event handlers.AuditEvent) {
+		audits = append(audits, event)
+	}}
+
+	req := withRouteParam(datasetReq("POST", store, owner, `{"logical_path":"incoming/file.csv"}`), "txn", txnID.String())
+	rec := httptest.NewRecorder()
+	h.CreateFileUploadURL(rec, req)
+	require.Equal(t, 200, rec.Code)
+	var out models.CreateDatasetFileUploadURLResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	assert.Equal(t, "PUT", out.Method)
+	assert.Equal(t, "local:///dataset-root/transactions/"+txnID.String()+"/incoming/file.csv", out.PhysicalURI)
+	assert.Equal(t, "incoming/file.csv", out.LogicalPath)
+	assert.Equal(t, "ri.foundry.main.transaction."+txnID.String(), out.TransactionRID)
+	require.Len(t, audits, 1)
+	assert.Equal(t, "files.upload_url", audits[0].Action)
+	assert.Equal(t, "incoming/file.csv", audits[0].Details["logical_path"])
+	assert.Equal(t, "transactions/"+txnID.String()+"/incoming/file.csv", audits[0].Details["object_key"])
+}
+
+func TestUploadTransactionFileContentStagesBytesAndMetadata(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	branchID := uuid.New()
+	txnID := uuid.New()
+	store.runtimeTransactions[txnID] = models.RuntimeTransaction{
+		ID:         txnID,
+		DatasetID:  datasetID,
+		BranchID:   branchID,
+		BranchName: "main",
+		TxType:     models.TransactionTypeAppend,
+		Status:     models.TransactionStatusOpen,
+		Metadata:   []byte(`{}`),
+		Providence: []byte(`{}`),
+		StartedAt:  time.Now().UTC(),
+	}
+	store.transactions[txnID] = string(models.TransactionStatusOpen)
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "dataset-root", []byte("secret"))
+	fs.RootDir = t.TempDir()
+	audits := []handlers.AuditEvent{}
+	h := &handlers.Handlers{Repo: store, BackingFS: fs, AuditSink: func(_ context.Context, event handlers.AuditEvent) {
+		audits = append(audits, event)
+	}}
+
+	req := withRouteParam(datasetReq("POST", store, owner, "trail_id,distance\nmesa,4.8\nridge,6.1\n"), "txn", txnID.String())
+	req.Header.Set("Content-Type", "text/csv")
+	req.URL.RawQuery = "path=incoming/run.csv&row_count_hint=2&operation=REPLACE"
+	rec := httptest.NewRecorder()
+	h.UploadTransactionFileContent(rec, req)
+
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var out models.UploadDatasetFileContentResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Equal(t, "incoming/run.csv", out.Path)
+	require.Equal(t, "text/csv", out.MediaType)
+	require.NotEmpty(t, out.SHA256)
+	require.NotNil(t, out.RowCountHint)
+	require.EqualValues(t, 2, *out.RowCountHint)
+	require.Contains(t, out.PhysicalURI, "local:///dataset-root/transactions/"+txnID.String()+"/incoming/run.csv")
+	require.Len(t, store.stagedFiles[txnID], 1)
+	staged := store.stagedFiles[txnID][0]
+	require.Equal(t, "incoming/run.csv", staged.LogicalPath)
+	require.Equal(t, models.FileOperationReplace, staged.Operation)
+	require.Equal(t, out.PhysicalURI, staged.PhysicalURI)
+	require.Equal(t, "text/csv", *staged.MediaType)
+	require.Equal(t, out.SHA256, *staged.SHA256)
+	require.JSONEq(t, `{"uri":"`+out.PhysicalURI+`","fs_id":"local","base_directory":"dataset-root","relative_path":"transactions/`+txnID.String()+`/incoming/run.csv","logical_path":"incoming/run.csv"}`, string(staged.StorageLocation))
+	require.Len(t, audits, 1)
+	require.Equal(t, "files.upload", audits[0].Action)
+}
+
+func TestDeleteTransactionFileStagesRemove(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	txnID := uuid.New()
+	store.runtimeTransactions[txnID] = models.RuntimeTransaction{
+		ID:         txnID,
+		DatasetID:  datasetID,
+		BranchID:   uuid.New(),
+		BranchName: "main",
+		TxType:     models.TransactionTypeDelete,
+		Status:     models.TransactionStatusOpen,
+		Metadata:   []byte(`{}`),
+		Providence: []byte(`{}`),
+		StartedAt:  time.Now().UTC(),
+	}
+	store.transactions[txnID] = string(models.TransactionStatusOpen)
+	h := &handlers.Handlers{Repo: store}
+
+	req := withRouteParam(datasetReq("DELETE", store, owner, `{"path":"incoming/run.csv"}`), "txn", txnID.String())
+	rec := httptest.NewRecorder()
+	h.DeleteTransactionFile(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var out models.DeleteDatasetFileContentResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Equal(t, "incoming/run.csv", out.Path)
+	require.Equal(t, string(models.FileOperationRemove), out.Operation)
+	require.Len(t, store.stagedFiles[txnID], 1)
+	require.Equal(t, models.FileOperationRemove, store.stagedFiles[txnID][0].Operation)
+	require.Equal(t, "incoming/run.csv", store.stagedFiles[txnID][0].LogicalPath)
+}
+
+func TestCreateFileUploadURLRejectsClosedTransaction(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	txnID := uuid.New()
+	store.transactions[txnID] = "COMMITTED"
+	h := &handlers.Handlers{Repo: store, BackingFS: storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("secret"))}
+
+	req := withRouteParam(datasetReq("POST", store, owner, `{"logical_path":"file.csv"}`), "txn", txnID.String())
+	rec := httptest.NewRecorder()
+	h.CreateFileUploadURL(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestCreateFileUploadURLRejectsUnsafeLogicalPath(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	txnID := uuid.New()
+	store.transactions[txnID] = "OPEN"
+	h := &handlers.Handlers{Repo: store, BackingFS: storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("secret"))}
+
+	req := withRouteParam(datasetReq("POST", store, owner, `{"logical_path":"../secret.csv"}`), "txn", txnID.String())
+	rec := httptest.NewRecorder()
+	h.CreateFileUploadURL(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "invalid logical_path")
+}
+
+func TestCreateFileUploadURLReportsMachineReadableUnavailableWithoutBackingFS(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	txnID := uuid.New()
+	store.transactions[txnID] = "OPEN"
+	h := &handlers.Handlers{Repo: store}
+
+	req := withRouteParam(datasetReq("POST", store, owner, `{"logical_path":"incoming/file.csv"}`), "txn", txnID.String())
+	rec := httptest.NewRecorder()
+	h.CreateFileUploadURL(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assertJSONErrorCode(t, rec, "backing_filesystem_unavailable")
+}
+
+func catalogReq(method string, store *fakeStore, claims *authmw.Claims, body string) *http.Request {
+	rid := "ri.foundry.main.dataset." + store.datasets[0].ID.String()
+	req := httptest.NewRequest(method, "/v1/datasets/"+rid, strings.NewReader(body))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), claims))
+	return withRouteParam(req, "rid", rid)
+}
+
+func TestCatalogFacetsHandlerReturnsRustShape(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	store.datasets[0].Tags = []string{"finance", "daily"}
+	store.datasets = append(store.datasets, models.Dataset{ID: uuid.New(), Name: "inventory", Format: "parquet", StoragePath: "s3://bucket/inventory", OwnerID: owner, Tags: []string{"finance"}, CurrentVersion: 1, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC()})
+	h := &handlers.Handlers{Repo: store}
+	req := httptest.NewRequest(http.MethodGet, "/v1/catalog/facets", nil)
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: owner}))
+	rec := httptest.NewRecorder()
+
+	h.GetCatalogFacets(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var facets models.CatalogFacets
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &facets))
+	require.Equal(t, []models.CatalogTagFacet{{Value: "finance", Count: 2}, {Value: "daily", Count: 1}}, facets.Tags)
+	require.Equal(t, []models.CatalogOwnerFacet{{OwnerID: owner, Count: 2}}, facets.Owners)
+}
+
+func TestGetDatasetMetadataReturnsDirectMarkingsOnly(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	directID := uuid.New()
+	store.markings[datasetID] = []models.EffectiveMarking{
+		{ID: uuid.New(), Source: models.MarkingReason{Kind: "inherited_from_upstream"}},
+		{ID: directID, Source: models.MarkingReason{Kind: "direct"}},
+	}
+	h := &handlers.Handlers{Repo: store}
+	rid := "ri.foundry.main.dataset." + datasetID.String()
+	req := httptest.NewRequest(http.MethodGet, "/internal/datasets/"+rid+"/metadata", nil)
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: owner}))
+	req = withRouteParam(req, "rid", rid)
+	rec := httptest.NewRecorder()
+
+	h.GetDatasetMetadata(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	var metadata models.InternalDatasetMetadata
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &metadata))
+	require.Equal(t, datasetID, metadata.ID)
+	require.Equal(t, []uuid.UUID{directID}, metadata.Markings)
+}
+
+func TestDatasetModelCatalogHandlersReadAndPatch(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	store.markings[datasetID] = []models.EffectiveMarking{{ID: uuid.New(), Source: models.MarkingReason{Kind: "direct"}}}
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner}
+
+	req := catalogReq(http.MethodGet, store, claims, "")
+	rec := httptest.NewRecorder()
+	h.GetDatasetModel(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var model models.DatasetRichModel
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &model))
+	require.Equal(t, datasetID, model.ID)
+	require.Len(t, model.Markings, 1)
+
+	claims.Permissions = []string{"dataset.write"}
+	req = catalogReq(http.MethodPatch, store, claims, `{"name":"sales_v2","format":"CSV"}`)
+	rec = httptest.NewRecorder()
+	h.PatchDatasetMetadata(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var patched models.CatalogDataset
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &patched))
+	require.Equal(t, "sales_v2", patched.Name)
+	require.Equal(t, "csv", patched.Format)
+}
+
+func TestDatasetCatalogHandlersRejectUnauthedForbiddenAndBadInput(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/datasets/x/markings", nil)
+	req = withRouteParam(req, "rid", "ri.foundry.main.dataset."+store.datasets[0].ID.String())
+	rec := httptest.NewRecorder()
+	h.ListDatasetMarkings(rec, req)
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+
+	claims := &authmw.Claims{Sub: owner}
+	req = catalogReq(http.MethodPut, store, claims, `{"markings":[]}`)
+	rec = httptest.NewRecorder()
+	h.PutDatasetMarkings(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	claims.Permissions = []string{"dataset.write"}
+	req = catalogReq(http.MethodPut, store, claims, `{"files":[{"path":"","storage_path":"s3://x"}]}`)
+	rec = httptest.NewRecorder()
+	h.PutDatasetFileIndex(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestDatasetCatalogPutHandlersAreIdempotentAndReturnLists(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	admin := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.admin", "dataset.write"}}
+	markingID := uuid.New()
+
+	req := catalogReq(http.MethodPut, store, admin, `{"markings":["`+markingID.String()+`"]}`)
+	rec := httptest.NewRecorder()
+	h.PutDatasetMarkings(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var markings []models.EffectiveMarking
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &markings))
+	require.Len(t, markings, 1)
+	require.Equal(t, "direct", markings[0].Source.Kind)
+
+	req = catalogReq(http.MethodPut, store, admin, `{"permissions":[{"principal_kind":"user","principal_id":"u1","role":"viewer","actions":["read"]}]}`)
+	rec = httptest.NewRecorder()
+	h.PutDatasetPermissions(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var perms []models.DatasetPermissionEdge
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &perms))
+	require.Len(t, perms, 1)
+
+	req = catalogReq(http.MethodPut, store, admin, `{"links":[{"direction":"upstream","target_rid":"ri.parent"}]}`)
+	rec = httptest.NewRecorder()
+	h.PutDatasetLineageLinks(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var links []models.DatasetLineageLink
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &links))
+	require.Len(t, links, 1)
+
+	size := int64(42)
+	req = catalogReq(http.MethodPut, store, admin, `{"files":[{"path":"part-000.parquet","storage_path":"s3://x/part-000.parquet","size_bytes":`+strconv.FormatInt(size, 10)+`}]}`)
+	rec = httptest.NewRecorder()
+	h.PutDatasetFileIndex(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var files []models.DatasetFileIndexEntry
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	require.Len(t, files, 1)
+}
+
+func TestDatasetCatalogNotFoundAndConflict(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.admin"}}
+
+	req := httptest.NewRequest(http.MethodGet, "/v1/datasets/ri.missing/permissions", nil)
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), claims))
+	req = withRouteParam(req, "rid", "ri.missing")
+	rec := httptest.NewRecorder()
+	h.ListDatasetPermissions(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+
+	store.permissionConflict = true
+	req = catalogReq(http.MethodPut, store, claims, `{"permissions":[{"principal_kind":"user","principal_id":"u1","role":"viewer","actions":["read"]}]}`)
+	rec = httptest.NewRecorder()
+	h.PutDatasetPermissions(rec, req)
+	require.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestAdvancedBranchLifecycleHandlers(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	parent := models.DatasetBranch{ID: uuid.New(), RID: "ri.foundry.main.branch.parent", DatasetID: datasetID, DatasetRID: "ri.foundry.main.dataset." + datasetID.String(), Name: "master", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}
+	store.branches[datasetID] = []models.DatasetBranch{parent}
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+
+	req := catalogReq(http.MethodPost, store, claims, `{"name":"feature","parent_branch":"master"}`)
+	rec := httptest.NewRecorder()
+	h.CreateBranch(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var created models.RuntimeBranch
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.Equal(t, "feature", created.Name)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	rec = httptest.NewRecorder()
+	h.ListBranches(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var page models.Page[models.RuntimeBranch]
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
+	require.Len(t, page.Data, 2)
+
+	req = withRouteParam(catalogReq(http.MethodGet, store, claims, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.BranchAncestry(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var ancestry []map[string]any
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &ancestry))
+	require.Len(t, ancestry, 2)
+	require.Equal(t, "feature", ancestry[0]["name"])
+	require.Equal(t, "master", ancestry[1]["name"])
+	require.Equal(t, true, ancestry[1]["is_root"])
+
+	req = withRouteParam(catalogReq(http.MethodGet, store, claims, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.PreviewDeleteBranch(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = withRouteParam(catalogReq(http.MethodDelete, store, claims, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.DeleteBranch(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestFoundryBranchCRUDAndTransactionHistory(t *testing.T) {
+	owner := uuid.New()
+	claims := &authmw.Claims{Sub: owner, Roles: []string{"admin"}}
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	datasetID := store.datasets[0].ID
+	require.NoError(t, store.EnsureDefaultBranch(context.Background(), &store.datasets[0]))
+	mainBranch := store.branches[datasetID][0]
+
+	tx, err := store.StartTransaction(context.Background(), datasetID, mainBranch.ID, mainBranch.Name, models.TransactionTypeAppend, "seed", nil, owner)
+	require.NoError(t, err)
+	require.NoError(t, store.CommitTransaction(context.Background(), datasetID, tx.ID))
+	txRID := models.TransactionRID(tx.ID)
+
+	req := catalogReq(http.MethodPost, store, claims, `{"name":"feature","transactionRid":"`+txRID+`"}`)
+	rec := httptest.NewRecorder()
+	h.CreateFoundryBranch(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var created models.FoundryBranch
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.Equal(t, "feature", created.Name)
+	require.NotNil(t, created.TransactionRID)
+	require.Equal(t, txRID, *created.TransactionRID)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	rec = httptest.NewRecorder()
+	h.ListFoundryBranches(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var listed models.FoundryListBranchesResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &listed))
+	require.Len(t, listed.Data, 2)
+
+	req = withRouteParam(catalogReq(http.MethodGet, store, claims, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.GetFoundryBranch(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var got models.FoundryBranch
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &got))
+	require.Equal(t, txRID, *got.TransactionRID)
+
+	req = withRouteParam(catalogReq(http.MethodGet, store, claims, ""), "branch", "main")
+	rec = httptest.NewRecorder()
+	h.ListFoundryBranchTransactions(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var history models.FoundryListTransactionsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &history))
+	require.Len(t, history.Data, 1)
+	require.Equal(t, models.TransactionStatusCommitted, history.Data[0].Status)
+
+	req = withRouteParam(catalogReq(http.MethodDelete, store, claims, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.DeleteFoundryBranch(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code)
+}
+
+func TestFoundryDeleteProtectedDefaultBranchRejected(t *testing.T) {
+	owner := uuid.New()
+	claims := &authmw.Claims{Sub: owner, Roles: []string{"admin"}}
+	store := newFakeStore(owner)
+	require.NoError(t, store.EnsureDefaultBranch(context.Background(), &store.datasets[0]))
+	h := &handlers.Handlers{Repo: store}
+
+	req := withRouteParam(catalogReq(http.MethodDelete, store, claims, ""), "branch", "main")
+	rec := httptest.NewRecorder()
+	h.DeleteFoundryBranch(rec, req)
+	require.Equal(t, http.StatusPreconditionFailed, rec.Code)
+}
+
+func TestAdvancedBranchRetentionCompareFallbacksAndValidation(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	store.branches[datasetID] = []models.DatasetBranch{{ID: uuid.New(), RID: "ri.branch.master", DatasetID: datasetID, DatasetRID: "ri.dataset", Name: "master", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}, {ID: uuid.New(), RID: "ri.branch.feature", DatasetID: datasetID, DatasetRID: "ri.dataset", Name: "feature", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}}
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+
+	req := withRouteParam(catalogReq(http.MethodPatch, store, claims, `{"policy":"TTL_DAYS","ttl_days":7}`), "branch", "feature")
+	rec := httptest.NewRecorder()
+	h.UpdateRetention(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = withRouteParam(catalogReq(http.MethodPatch, store, claims, `{"policy":"TTL_DAYS","ttl_days":0}`), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.UpdateRetention(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "base=master&compare=feature"
+	rec = httptest.NewRecorder()
+	h.CompareBranches(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = withRouteParam(catalogReq(http.MethodPut, store, claims, `{"fallbacks":["master"]}`), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.PutFallbacks(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var fallbacks []models.RuntimeFallbackEntry
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &fallbacks))
+	require.Equal(t, []models.RuntimeFallbackEntry{{Position: 0, FallbackBranchName: "master"}}, fallbacks)
+
+	req = withRouteParam(catalogReq(http.MethodGet, store, claims, ""), "branch", "feature")
+	rec = httptest.NewRecorder()
+	h.GetBranchMarkings(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestViewsSchemaPreviewHandlers(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+
+	req := catalogReq(http.MethodPost, store, claims, `{"name":"latest_orders","sql":"select * from orders","materialized":true}`)
+	rec := httptest.NewRecorder()
+	h.CreateView(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var view models.DatasetView
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &view))
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	rec = httptest.NewRecorder()
+	h.ListViews(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_or_action", "latest_orders")
+	rec = httptest.NewRecorder()
+	h.GetView(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodPost, store, claims, "{}")
+	req = withRouteParam(req, "view_or_action", "latest_orders:refresh")
+	rec = httptest.NewRecorder()
+	h.ViewAction(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	schemaJSON := `{"schema":{"file_format":"parquet","fields":[{"name":"id","field_type":"STRING","type":"STRING","nullable":false}]}}`
+	req = catalogReq(http.MethodPost, store, claims, schemaJSON)
+	req = withRouteParam(req, "view_id", view.ID.String())
+	rec = httptest.NewRecorder()
+	h.PutViewSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var schema models.SchemaResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &schema))
+	require.Equal(t, view.ID, schema.ViewID)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_id", view.ID.String())
+	rec = httptest.NewRecorder()
+	h.GetViewSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	rec = httptest.NewRecorder()
+	h.GetCurrentView(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "ts=2026-05-07T00:00:00Z"
+	rec = httptest.NewRecorder()
+	h.GetViewAt(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "base_branch=master&target_branch=master"
+	rec = httptest.NewRecorder()
+	h.CompareViews(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_id", view.ID.String())
+	rec = httptest.NewRecorder()
+	h.ListViewFiles(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+}
+
+func TestLogicalViewCreateBackingsAndUnionPreview(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	baseDatasetID := store.datasets[0].ID
+	second := store.datasets[0]
+	second.ID = uuid.New()
+	second.Name = "sales_eu"
+	second.DisplayName = second.Name
+	second.RID = "ri.foundry.main.dataset." + second.ID.String()
+	second.StoragePath = "s3://bucket/sales_eu"
+	second.Path = "/datasets/" + second.Name
+	store.datasets = append(store.datasets, second)
+
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("secret"))
+	fs.RootDir = t.TempDir()
+	objectKeyUS := "datasets/" + baseDatasetID.String() + "/daily/us.csv"
+	objectKeyEU := "datasets/" + second.ID.String() + "/daily/eu.csv"
+	require.NoError(t, fs.WriteLocalObject(objectKeyUS, []byte("id,name\n1,Ada\n2,Ben\n")))
+	require.NoError(t, fs.WriteLocalObject(objectKeyEU, []byte("id,name\n2,Benoit\n3,Cora\n")))
+	media := "text/csv"
+	store.files[baseDatasetID] = []models.DatasetFile{{
+		ID:            uuid.New(),
+		DatasetID:     baseDatasetID,
+		TransactionID: uuid.New(),
+		LogicalPath:   "daily/us.csv",
+		PhysicalURI:   "local:///" + objectKeyUS,
+		SizeBytes:     20,
+		MediaType:     &media,
+		Status:        string(models.DatasetFileStatusActive),
+		CreatedAt:     time.Now().UTC(),
+		ModifiedAt:    time.Now().UTC(),
+		UpdatedTime:   time.Now().UTC(),
+	}}
+	store.files[second.ID] = []models.DatasetFile{{
+		ID:            uuid.New(),
+		DatasetID:     second.ID,
+		TransactionID: uuid.New(),
+		LogicalPath:   "daily/eu.csv",
+		PhysicalURI:   "local:///" + objectKeyEU,
+		SizeBytes:     24,
+		MediaType:     &media,
+		Status:        string(models.DatasetFileStatusActive),
+		CreatedAt:     time.Now().UTC(),
+		ModifiedAt:    time.Now().UTC(),
+		UpdatedTime:   time.Now().UTC(),
+	}}
+
+	h := &handlers.Handlers{Repo: store, BackingFS: fs}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	body := `{
+		"name": "global_sales",
+		"kind": "logical",
+		"backing_datasets": [
+			{"dataset_rid": "` + store.datasets[0].RID + `", "branch": "main", "alias": "us"},
+			{"dataset_rid": "` + second.RID + `", "branch": "main", "alias": "eu"}
+		],
+		"primary_key": ["id"],
+		"schema": {
+			"file_format": "TEXT",
+			"fields": [
+				{"name": "id", "type": "LONG", "nullable": false},
+				{"name": "name", "type": "STRING", "nullable": false}
+			],
+			"custom_metadata": {"csv": {"delimiter": ",", "quote": "\"", "escape": "\\", "header": true, "nullValue": "", "charset": "UTF-8", "encoding": "UTF-8", "parseErrorBehavior": "NULL"}}
+		}
+	}`
+	req := catalogReq(http.MethodPost, store, claims, body)
+	rec := httptest.NewRecorder()
+	h.CreateView(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+	var view models.DatasetView
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &view))
+	require.Equal(t, models.DatasetViewKindLogical, view.Kind)
+	require.False(t, view.Materialized)
+	require.True(t, view.TransformInputOnly)
+	require.Equal(t, []string{"id"}, view.PrimaryKey)
+	require.Len(t, view.BackingDatasets, 2)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_id", view.ID.String())
+	rec = httptest.NewRecorder()
+	h.ListViewBackingDatasets(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var backing models.ViewBackingDatasetsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &backing))
+	require.Len(t, backing.Data, 2)
+	require.Equal(t, []string{"id"}, backing.PrimaryKey)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_id", view.ID.String())
+	req.URL.RawQuery = "sort=id&limit=10"
+	rec = httptest.NewRecorder()
+	h.PreviewMaterializedView(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var preview models.PreviewDataResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+	require.Equal(t, 3, preview.TotalRows)
+	require.Len(t, preview.Rows, 3)
+	var secondName string
+	require.NoError(t, json.Unmarshal(preview.Rows[1][1], &secondName))
+	require.Equal(t, "Benoit", secondName)
+	require.Contains(t, strings.Join(preview.Warnings, " "), "does not read stored view files")
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_id", view.ID.String())
+	rec = httptest.NewRecorder()
+	h.ListViewFiles(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var files []models.RuntimeViewFile
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &files))
+	require.Empty(t, files)
+}
+
+func TestPreviewCurrentSchemaAndValidateHandlers(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	view, err := store.CreateView(context.Background(), store.datasets[0].ID, &models.CreateDatasetViewRequest{Name: "v", SQL: "select *"})
+	require.NoError(t, err)
+	_, err = store.PutViewSchema(context.Background(), view.ID, store.datasets[0].ID, nil, models.DatasetSchema{FileFormat: "parquet", Fields: []models.Field{{Name: "id", Type: "STRING"}}}, "hash")
+	require.NoError(t, err)
+
+	req := catalogReq(http.MethodGet, store, claims, "")
+	rec := httptest.NewRecorder()
+	h.GetCurrentSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "limit=10&offset=2&format=csv"
+	rec = httptest.NewRecorder()
+	h.PreviewDataset(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var preview models.PreviewDataResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+	require.Equal(t, 10, preview.Limit)
+	require.Equal(t, 2, preview.Offset)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req = withRouteParam(req, "view_id", view.ID.String())
+	rec = httptest.NewRecorder()
+	h.PreviewMaterializedView(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	req = catalogReq(http.MethodPost, store, claims, `{"schema":{"file_format":"parquet","fields":[{"name":"","field_type":"STRING","type":"STRING","nullable":false}]}}`)
+	rec = httptest.NewRecorder()
+	h.ValidateSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var validation models.ValidateResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &validation))
+	require.False(t, validation.Conforms)
+}
+
+func TestFoundryDatasetSchemaHandlersSupportVersionedComplexSchemas(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	txnID := uuid.New()
+	txnRID := "ri.foundry.main.transaction." + txnID.String()
+	rid := store.datasets[0].RID
+
+	putBody := `{
+		"branchName": "main",
+		"dataframeReader": "PARQUET",
+		"endTransactionRid": "` + txnRID + `",
+		"schema": {
+			"fieldSchemaList": [
+				{"name": "id", "type": "STRING", "nullable": false, "customMetadata": {"primaryKey": true}},
+				{"name": "amount", "type": "DECIMAL", "precision": 10, "scale": 2, "nullable": true},
+				{"name": "tags", "type": "ARRAY", "arraySubtype": {"type": "STRING", "nullable": true}, "nullable": true},
+				{"name": "attributes", "type": "MAP", "mapKeyType": {"type": "STRING", "nullable": false}, "mapValueType": {"type": "STRING", "nullable": true}, "nullable": true},
+				{"name": "payload", "type": "BINARY", "nullable": true},
+				{"name": "event_date", "type": "DATE", "nullable": true},
+				{"name": "event_ts", "type": "TIMESTAMP", "nullable": true},
+				{"name": "details", "type": "STRUCT", "subSchemas": [{"name": "country", "type": "STRING", "nullable": true}], "nullable": true}
+			]
+		}
+	}`
+	req := catalogReq(http.MethodPut, store, claims, putBody)
+	rec := httptest.NewRecorder()
+	h.PutFoundryDatasetSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var written models.FoundryDatasetSchemaResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &written))
+	require.Equal(t, "main", written.BranchName)
+	require.Equal(t, txnRID, written.EndTransactionRID)
+	require.NotEmpty(t, written.VersionID)
+	require.Len(t, written.Schema.FieldSchemaList, 8)
+	require.Equal(t, models.FieldTypeStruct, written.Schema.FieldSchemaList[7].Type)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "branchName=main&endTransactionRid=" + txnRID
+	rec = httptest.NewRecorder()
+	h.GetFoundryDatasetSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var fetched models.FoundryDatasetSchemaResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &fetched))
+	require.Equal(t, written.VersionID, fetched.VersionID)
+	require.Equal(t, txnRID, fetched.EndTransactionRID)
+	require.Equal(t, "id", fetched.Schema.FieldSchemaList[0].Name)
+	require.JSONEq(t, `{"primaryKey":true}`, string(fetched.Schema.FieldSchemaList[0].CustomMetadata))
+	wireSchema, err := json.Marshal(fetched.Schema)
+	require.NoError(t, err)
+	require.Contains(t, string(wireSchema), "arraySubtype")
+	require.NotContains(t, string(wireSchema), "arraySubType")
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	rec = httptest.NewRecorder()
+	h.GetFoundryDatasetSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var defaultBranchSchema models.FoundryDatasetSchemaResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &defaultBranchSchema))
+	require.Equal(t, "main", defaultBranchSchema.BranchName)
+
+	req = httptest.NewRequest(http.MethodPost, "/api/v2/datasets/getSchemaBatch", strings.NewReader(`[{"datasetRid":"`+rid+`","branchName":"main","versionId":"`+written.VersionID+`"}]`))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), claims))
+	rec = httptest.NewRecorder()
+	h.GetFoundryDatasetSchemaBatch(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var batch models.GetSchemaDatasetsBatchResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &batch))
+	require.Contains(t, batch.Data, rid)
+	require.Equal(t, written.VersionID, batch.Data[rid].VersionID)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "branchName=main&limit=10"
+	rec = httptest.NewRecorder()
+	h.ListDatasetSchemaHistory(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var history models.Page[models.SchemaEvolutionEntry]
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &history))
+	require.NotEmpty(t, history.Data)
+	require.Equal(t, written.VersionID, history.Data[0].VersionID)
+	require.True(t, history.Data[0].Changed)
+
+	invalidBody := `{"branchName":"main","schema":{"fieldSchemaList":[{"name":"bad_array","type":"ARRAY","nullable":true}]}}`
+	req = catalogReq(http.MethodPut, store, claims, invalidBody)
+	rec = httptest.NewRecorder()
+	h.PutFoundryDatasetSchema(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestInferDatasetSchemaSamplesCsvAndAppliesParserMetadata(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("secret"))
+	fs.RootDir = t.TempDir()
+	objectKey := "datasets/" + datasetID.String() + "/daily/sales.csv"
+	require.NoError(t, fs.WriteLocalObject(objectKey, []byte("id,amount,active,day\n1,12.50,true,2026-05-01\n2,,false,2026-05-02\n")))
+	media := "text/csv"
+	store.files[datasetID] = []models.DatasetFile{{
+		ID:            uuid.New(),
+		DatasetID:     datasetID,
+		TransactionID: uuid.New(),
+		LogicalPath:   "daily/sales.csv",
+		PhysicalURI:   "local:///" + objectKey,
+		SizeBytes:     72,
+		MediaType:     &media,
+		Status:        string(models.DatasetFileStatusActive),
+		CreatedAt:     time.Now().UTC(),
+		ModifiedAt:    time.Now().UTC(),
+		UpdatedTime:   time.Now().UTC(),
+	}}
+	h := &handlers.Handlers{Repo: store, BackingFS: fs}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	body := `{
+		"branchName": "main",
+		"format": "CSV",
+		"paths": ["daily/sales.csv"],
+		"apply": true,
+		"parserOptions": {
+			"delimiter": ",",
+			"quote": "\"",
+			"escape": "\\",
+			"header": true,
+			"nullValue": "",
+			"encoding": "UTF-8",
+			"skipLines": 0,
+			"jaggedRowBehavior": "FILL_NULLS",
+			"parseErrorBehavior": "NULL",
+			"filePathColumn": true,
+			"importedAtColumn": true,
+			"rowNumberColumn": true,
+			"dynamicTyping": true
+		}
+	}`
+	req := catalogReq(http.MethodPost, store, claims, body)
+	rec := httptest.NewRecorder()
+	h.InferDatasetSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var out models.InferDatasetSchemaResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Equal(t, "main", out.BranchName)
+	require.NotNil(t, out.Applied)
+	require.Equal(t, 2, out.SampleRows)
+	require.Len(t, out.DatasetSchema.Fields, 7)
+	require.Equal(t, "id", out.DatasetSchema.Fields[0].Name)
+	require.Equal(t, models.FieldTypeLong, out.DatasetSchema.Fields[0].Type)
+	require.Equal(t, models.FieldTypeDouble, out.DatasetSchema.Fields[1].Type)
+	require.Equal(t, models.FieldTypeBoolean, out.DatasetSchema.Fields[2].Type)
+	require.Equal(t, models.FieldTypeDate, out.DatasetSchema.Fields[3].Type)
+	require.Equal(t, "__file_path", out.DatasetSchema.Fields[4].Name)
+	require.NotNil(t, out.DatasetSchema.CustomMetadata)
+	require.NotNil(t, out.DatasetSchema.CustomMetadata.CSV)
+	require.Equal(t, "FILL_NULLS", out.DatasetSchema.CustomMetadata.CSV.JaggedRowBehavior)
+	require.True(t, out.DatasetSchema.CustomMetadata.CSV.RowNumberColumn)
+	require.NotEmpty(t, out.Warnings)
+}
+
+func TestInferDatasetSchemaSupportsInlineJSONSamples(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	body := `{
+		"branchName": "main",
+		"format": "JSON",
+		"samples": [
+			{"id": "a1", "score": 3.5, "tags": ["vip"], "payload": {"country": "US"}},
+			{"id": "a2", "score": 4, "tags": ["trial"], "payload": {"country": "ES"}}
+		],
+		"parserOptions": {"header": true, "dynamicTyping": true, "rowNumberColumn": true}
+	}`
+	req := catalogReq(http.MethodPost, store, claims, body)
+	rec := httptest.NewRecorder()
+	h.InferDatasetSchema(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+	var out models.InferDatasetSchemaResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	require.Equal(t, 2, out.SampleRows)
+	require.Len(t, out.DatasetSchema.Fields, 5)
+	fieldTypes := map[string]models.SchemaFieldType{}
+	for _, field := range out.DatasetSchema.Fields {
+		fieldTypes[field.Name] = field.Type
+	}
+	require.Equal(t, models.FieldTypeString, fieldTypes["id"])
+	require.Equal(t, models.FieldTypeDouble, fieldTypes["score"])
+	require.Equal(t, models.FieldTypeArray, fieldTypes["tags"])
+	require.Equal(t, models.FieldTypeStruct, fieldTypes["payload"])
+	require.Equal(t, models.FieldTypeLong, fieldTypes["__row_number"])
+}
+
+func TestPreviewDatasetReadsTableRowsWithSchemaControlsAndParseErrors(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "", []byte("secret"))
+	fs.RootDir = t.TempDir()
+	objectKey := "datasets/" + datasetID.String() + "/daily/sales.csv"
+	require.NoError(t, fs.WriteLocalObject(objectKey, []byte("id,amount,active,day\n1,10.5,true,2026-05-01\n2,oops,true,2026-05-02\n3,30.25,true,2026-05-03\n4,5,false,2026-05-04\n")))
+	media := "text/csv"
+	store.files[datasetID] = []models.DatasetFile{{
+		ID:            uuid.New(),
+		DatasetID:     datasetID,
+		TransactionID: uuid.New(),
+		LogicalPath:   "daily/sales.csv",
+		PhysicalURI:   "local:///" + objectKey,
+		SizeBytes:     128,
+		MediaType:     &media,
+		Status:        string(models.DatasetFileStatusActive),
+		CreatedAt:     time.Now().UTC(),
+		ModifiedAt:    time.Now().UTC(),
+		UpdatedTime:   time.Now().UTC(),
+	}}
+	csvOptions := &models.CsvOptions{Delimiter: ",", Quote: "\"", Escape: "\\", Header: true, NullValue: "", Charset: "UTF-8", Encoding: "UTF-8", DynamicTyping: true}
+	_, err := store.PutDatasetSchema(context.Background(), datasetID, "main", nil, "TEXT", models.DatasetSchema{
+		FileFormat:     models.FileFormatText,
+		CustomMetadata: &models.CustomMetadata{CSV: csvOptions},
+		Fields: []models.Field{
+			{Name: "id", Type: models.FieldTypeLong, Nullable: false},
+			{Name: "amount", Type: models.FieldTypeDouble, Nullable: true},
+			{Name: "active", Type: models.FieldTypeBoolean, Nullable: false},
+			{Name: "day", Type: models.FieldTypeDate, Nullable: false},
+		},
+	})
+	require.NoError(t, err)
+	h := &handlers.Handlers{Repo: store, BackingFS: fs}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+
+	req := catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "columns=id,amount&filter=active=true&sort=-amount&limit=2"
+	rec := httptest.NewRecorder()
+	h.PreviewDataset(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var preview models.PreviewDataResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+	require.Equal(t, []string{"id", "amount"}, preview.Columns)
+	require.Equal(t, 3, preview.TotalRows)
+	require.Len(t, preview.Rows, 2)
+	var firstID int64
+	require.NoError(t, json.Unmarshal(preview.Rows[0][0], &firstID))
+	require.Equal(t, int64(3), firstID)
+	require.NotEmpty(t, preview.ParseErrors)
+	require.Equal(t, "daily/sales.csv", preview.ParseErrors[0].FilePath)
+	require.Equal(t, "amount", preview.ParseErrors[0].Field)
+	require.Equal(t, "TYPE_MISMATCH", preview.ParseErrors[0].Kind)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "sample=true&sample_size=1&sample_seed=7"
+	rec = httptest.NewRecorder()
+	h.PreviewDataset(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+	require.True(t, preview.Sampled)
+	require.Len(t, preview.Rows, 1)
+
+	req = catalogReq(http.MethodGet, store, claims, "")
+	req.URL.RawQuery = "format=CSV&columns=id,amount&rowLimit=1&branchName=main"
+	rec = httptest.NewRecorder()
+	h.ReadTableDataset(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Header().Get("Content-Type"), "text/csv")
+	require.Equal(t, "id,amount\n1,10.5\n", rec.Body.String())
+}
+
+func TestCommitDatasetOutputCreatesTransactionSchemaFilesLineageAndPreview(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	targetID := uuid.New()
+	sourceRID := "ri.foundry.main.dataset." + uuid.NewString()
+	rid := "ri.foundry.main.dataset." + targetID.String()
+	body := `{
+		"create_if_missing": true,
+		"dataset_name": "Trail output",
+		"branch": "main",
+		"transaction_type": "SNAPSHOT",
+		"summary": "Pipeline output commit",
+		"schema": {
+			"file_format": "PARQUET",
+			"fields": [
+				{"name": "trail_id", "type": "STRING", "nullable": false},
+				{"name": "distance_miles", "type": "DOUBLE", "nullable": false}
+			]
+		},
+		"files": [{
+			"logical_path": "part-00000.ndjson",
+			"storage_path": "pipeline-build/run/output/part-00000.ndjson",
+			"size_bytes": 128,
+			"content_type": "application/x-ndjson",
+			"metadata": {"sha256": "abc"}
+		}],
+		"preview_columns": ["trail_id", "distance_miles"],
+		"preview_rows": [["mesa", 4.8], ["green", 6.1]],
+		"lineage_links": [{
+			"direction": "upstream",
+			"target_rid": "` + sourceRID + `",
+			"target_kind": "dataset",
+			"relation_kind": "derived_from",
+			"metadata": {"node_id": "output"}
+		}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/datasets/"+rid+"/outputs:commit", strings.NewReader(body))
+	req = req.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}))
+	req = withRouteParam(req, "rid", rid)
+	rec := httptest.NewRecorder()
+	h.CommitDatasetOutput(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+
+	var out models.CommitDatasetOutputResponse
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&out))
+	require.Equal(t, targetID, out.DatasetID)
+	require.Equal(t, models.TransactionStatusCommitted, out.Transaction.Status)
+	require.Len(t, store.stagedFiles[out.Transaction.ID], 1)
+	require.Len(t, out.Files, 1)
+	require.Equal(t, "part-00000.ndjson", out.Files[0].Path)
+	require.Len(t, out.LineageLinks, 1)
+	require.Equal(t, sourceRID, out.LineageLinks[0].TargetRID)
+	require.Equal(t, []string{"trail_id", "distance_miles"}, out.Preview.Columns)
+	require.Len(t, out.Preview.Rows, 2)
+
+	previewReq := httptest.NewRequest(http.MethodGet, "/v1/datasets/"+rid+"/preview?limit=1", nil)
+	previewReq = previewReq.WithContext(authmw.ContextWithClaims(context.Background(), &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}))
+	previewReq = withRouteParam(previewReq, "rid", rid)
+	previewRec := httptest.NewRecorder()
+	h.PreviewDataset(previewRec, previewReq)
+	require.Equal(t, http.StatusOK, previewRec.Code, previewRec.Body.String())
+	var preview models.PreviewDataResponse
+	require.NoError(t, json.NewDecoder(previewRec.Body).Decode(&preview))
+	require.Equal(t, []string{"trail_id", "distance_miles"}, preview.Columns)
+	require.Len(t, preview.Rows, 1)
+}
+
+func TestLocalPresignProxyRoundTripAndSafety(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	root := t.TempDir()
+	fixed := time.Date(2026, 5, 7, 12, 0, 0, 0, time.UTC)
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "datasets", []byte("secret"))
+	fs.RootDir = root
+	fs.Now = func() time.Time { return fixed }
+	require.NoError(t, fs.WriteLocalObject("datasets/sales/part-000.parquet", []byte("hello")))
+	signed, err := fs.PresignedURL(storageabstraction.PhysicalLocation{FSID: "local", BaseDirectory: "datasets", RelativePath: "sales/part-000.parquet"}, time.Minute)
+	require.NoError(t, err)
+	h := &handlers.Handlers{Repo: store, BackingFS: fs}
+
+	req := httptest.NewRequest(http.MethodGet, signed.URL, nil)
+	req = withRouteParam(req, "*", "datasets/sales/part-000.parquet")
+	rec := httptest.NewRecorder()
+	h.LocalPresignProxy(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "hello", rec.Body.String())
+
+	req = httptest.NewRequest(http.MethodGet, strings.Replace(signed.URL, "sig=", "sig=tampered", 1), nil)
+	req = withRouteParam(req, "*", "datasets/sales/part-000.parquet")
+	rec = httptest.NewRecorder()
+	h.LocalPresignProxy(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	expired := fixed.Add(-time.Minute)
+	expiredURL := "http://files.local/v1/_internal/local-fs/datasets/sales/part-000.parquet?expires=" + strconv.FormatInt(expired.Unix(), 10) + "&sig=" + fs.SignLocalKey("datasets/sales/part-000.parquet", expired.Unix())
+	req = httptest.NewRequest(http.MethodGet, expiredURL, nil)
+	req = withRouteParam(req, "*", "datasets/sales/part-000.parquet")
+	rec = httptest.NewRecorder()
+	h.LocalPresignProxy(rec, req)
+	require.Equal(t, http.StatusForbidden, rec.Code)
+
+	req = httptest.NewRequest(http.MethodGet, signed.URL, nil)
+	req = withRouteParam(req, "*", "datasets/../secret.txt")
+	rec = httptest.NewRecorder()
+	h.LocalPresignProxy(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestLocalPresignProxyReportsMachineReadableUnavailableWithoutLocalBackingFS(t *testing.T) {
+	h := &handlers.Handlers{Repo: newFakeStore(uuid.New())}
+	req := httptest.NewRequest(http.MethodGet, "/v1/_internal/local-fs/datasets/file.csv?expires=1&sig=bad", nil)
+	req = withRouteParam(req, "*", "datasets/file.csv")
+	rec := httptest.NewRecorder()
+	h.LocalPresignProxy(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assertJSONErrorCode(t, rec, "local_backing_filesystem_unavailable")
+}
+
+func TestStorageDetailsAndMultipartUpload(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	deletedAt := time.Now().UTC()
+	store.files[datasetID] = []models.DatasetFile{{ID: uuid.New(), DatasetID: datasetID, TransactionID: uuid.New(), LogicalPath: "active.csv", PhysicalURI: "local:///active.csv", SizeBytes: 5, Status: "active"}, {ID: uuid.New(), DatasetID: datasetID, TransactionID: uuid.New(), LogicalPath: "deleted.csv", PhysicalURI: "local:///deleted.csv", SizeBytes: 7, DeletedAt: &deletedAt, Status: "deleted"}}
+	fs := storageabstraction.NewLocalBackingFS("http://files.local", "base", []byte("secret"))
+	fs.RootDir = t.TempDir()
+	h := &handlers.Handlers{Repo: store, BackingFS: fs, PresignTTL: 2 * time.Minute}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+
+	req := catalogReq(http.MethodGet, store, claims, "")
+	rec := httptest.NewRecorder()
+	h.StorageDetails(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var details models.StorageDetailsOut
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &details))
+	require.Equal(t, int64(5), details.TotalActiveBytes)
+	require.Equal(t, int64(1), details.TotalDeletedFiles)
+	require.Equal(t, uint64(120), details.PresignTTLSeconds)
+
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	require.NoError(t, writer.WriteField("logical_path", "incoming/data.csv"))
+	part, err := writer.CreateFormFile("file", "ignored.csv")
+	require.NoError(t, err)
+	_, err = part.Write([]byte("a,b\n1,2\n"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	req = catalogReq(http.MethodPost, store, claims, "")
+	req.Body = io.NopCloser(&body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.UploadData(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	items := store.fileIndex[datasetID]
+	require.Len(t, items, 1)
+	require.Equal(t, "incoming/data.csv", items[0].Path)
+	require.Equal(t, "local:///base/datasets/"+datasetID.String()+"/incoming/data.csv", items[0].StoragePath)
+	got, err := fs.ReadLocalObject("base/datasets/" + datasetID.String() + "/incoming/data.csv")
+	require.NoError(t, err)
+	require.Equal(t, "a,b\n1,2\n", string(got))
+}
+
+func TestStorageDetailsReportsMachineReadableUnavailableWithoutBackingFS(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	req := catalogReq(http.MethodGet, store, claims, "")
+	rec := httptest.NewRecorder()
+	h.StorageDetails(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assertJSONErrorCode(t, rec, "backing_filesystem_unavailable")
+}
+
+func TestUploadDataReportsMachineReadableUnavailableWithoutLocalBackingFS(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+	req := catalogReq(http.MethodPost, store, claims, "")
+	rec := httptest.NewRecorder()
+	h.UploadData(rec, req)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assertJSONErrorCode(t, rec, "local_backing_filesystem_unavailable")
+}
+
+func TestQualityRuleLifecycleHandlers(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner, Permissions: []string{"dataset.write"}}
+
+	req := catalogReq(http.MethodPost, store, claims, `{"name":"non-null-id","rule_type":"not_null","config":{"column":"id"}}`)
+	rec := httptest.NewRecorder()
+	h.CreateQualityRule(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var created models.DatasetQualityResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &created))
+	require.Len(t, created.Rules, 1)
+	assert.Equal(t, "non-null-id", created.Rules[0].Name)
+	assert.Equal(t, "medium", created.Rules[0].Severity)
+
+	newName := "id-not-null"
+	req = withRouteParam(catalogReq(http.MethodPatch, store, claims, `{"name":"`+newName+`","severity":"high"}`), "rule_id", created.Rules[0].ID.String())
+	rec = httptest.NewRecorder()
+	h.UpdateQualityRule(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var updated models.DatasetQualityResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &updated))
+	require.Len(t, updated.Rules, 1)
+	assert.Equal(t, newName, updated.Rules[0].Name)
+	assert.Equal(t, "high", updated.Rules[0].Severity)
+
+	req = withRouteParam(catalogReq(http.MethodDelete, store, claims, ``), "rule_id", created.Rules[0].ID.String())
+	rec = httptest.NewRecorder()
+	h.DeleteQualityRule(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var deleted models.DatasetQualityResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &deleted))
+	assert.Empty(t, deleted.Rules)
+
+	req = catalogReq(http.MethodPost, store, claims, `{}`)
+	rec = httptest.NewRecorder()
+	h.CreateQualityRule(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Empty(t, store.quality[datasetID].Rules)
+}
+
+func TestQualityReadAndRefreshHandlers(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	score := 0.97
+	profiledAt := time.Now().UTC()
+	store.quality[datasetID] = &models.DatasetQualityResponse{Score: &score, ProfiledAt: &profiledAt, History: []models.DatasetQualityHistoryEntry{}, Alerts: []models.DatasetQualityAlert{}, Rules: []models.DatasetQualityRule{}}
+	h := &handlers.Handlers{Repo: store}
+	claims := &authmw.Claims{Sub: owner}
+
+	req := catalogReq(http.MethodGet, store, claims, ``)
+	rec := httptest.NewRecorder()
+	h.GetDatasetQuality(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"score":0.97`)
+
+	req = catalogReq(http.MethodPost, store, claims, ``)
+	rec = httptest.NewRecorder()
+	h.RefreshDatasetQuality(rec, req)
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Contains(t, rec.Body.String(), "upload data before generating a quality profile")
+
+	store.files[datasetID] = []models.DatasetFile{{ID: uuid.New(), DatasetID: datasetID, LogicalPath: "part-000.parquet", PhysicalURI: "local:///part-000.parquet", Status: "active", SizeBytes: 42}}
+	req = catalogReq(http.MethodPost, store, claims, ``)
+	rec = httptest.NewRecorder()
+	h.RefreshDatasetQuality(rec, req)
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Contains(t, rec.Body.String(), `"score":0.97`)
+}
+
+func TestDatasetLintHandlerBuildsFindings(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	store.lint[datasetID] = &models.DatasetLintSummary{TrackedVersions: 24, BranchCount: 7, StaleBranchCount: 3, ActiveAlertCount: 2, SmallFileCount: 75}
+	h := &handlers.Handlers{Repo: store}
+
+	req := catalogReq(http.MethodGet, store, &authmw.Claims{Sub: owner}, ``)
+	rec := httptest.NewRecorder()
+	h.GetDatasetLint(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var out models.DatasetLintResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	assert.Equal(t, datasetID, out.DatasetID)
+	assert.Equal(t, "sales", out.DatasetName)
+	assert.Equal(t, 4, out.Summary.TotalFindings)
+	assert.Equal(t, 2, out.Summary.HighSeverity)
+	assert.Len(t, out.Findings, 4)
+	assert.Len(t, out.Recommendations, 4)
+}
+
+func TestDatasetHealthHandlerReadsPersistedSnapshot(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	rid := "ri.foundry.main.dataset." + datasetID.String()
+	now := time.Now().UTC()
+	store.health[rid] = &models.DatasetHealth{DatasetRID: rid, DatasetID: &datasetID, RowCount: 123, ColCount: 4, NullPctByColumn: map[string]float64{"id": 0}, FreshnessSeconds: 30, LastBuildStatus: "SUCCEEDED", Extras: []byte(`{}`), LastComputedAt: now}
+	h := &handlers.Handlers{Repo: store}
+
+	req := catalogReq(http.MethodGet, store, &authmw.Claims{Sub: owner}, ``)
+	rec := httptest.NewRecorder()
+	h.GetDatasetHealth(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var out models.DatasetHealth
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	assert.Equal(t, rid, out.DatasetRID)
+	assert.Equal(t, int64(123), out.RowCount)
+
+	delete(store.health, rid)
+	req = catalogReq(http.MethodGet, store, &authmw.Claims{Sub: owner}, ``)
+	rec = httptest.NewRecorder()
+	h.GetDatasetHealth(rec, req)
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func transactionReq(method string, store *fakeStore, owner uuid.UUID, branch string, txn *uuid.UUID, body string) *http.Request {
+	target := "/v1/datasets/" + store.datasets[0].ID.String() + "/branches/" + branch + "/transactions"
+	if txn != nil {
+		target += "/" + txn.String()
+	}
+	req := authedReq(method, target, body, owner)
+	req = withRouteParam(req, "rid", store.datasets[0].ID.String())
+	req = withRouteParam(req, "branch", branch)
+	if txn != nil {
+		req = withRouteParam(req, "txn", txn.String())
+	}
+	return req
+}
+
+func TestTransactionHandlersLifecycleAndBatch(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	store.branches[datasetID] = []models.DatasetBranch{{ID: uuid.New(), DatasetID: datasetID, Name: "master", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}}
+	h := &handlers.Handlers{Repo: store}
+
+	startBody := `{"transactionType":"APPEND","summary":"load","providence":{"source":"test"}}`
+	rec := httptest.NewRecorder()
+	h.StartTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", nil, startBody))
+	require.Equal(t, http.StatusCreated, rec.Code)
+	require.Contains(t, rec.Body.String(), `"rid":"ri.foundry.main.transaction.`)
+	require.Contains(t, rec.Body.String(), `"transactionType":"APPEND"`)
+	require.Contains(t, rec.Body.String(), `"createdTime":`)
+	var opened models.RuntimeTransaction
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&opened))
+	require.Equal(t, models.TransactionStatusOpen, opened.Status)
+
+	rec = httptest.NewRecorder()
+	h.GetTransaction(rec, transactionReq(http.MethodGet, store, owner, "master", &opened.ID, ""))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.NotEmpty(t, rec.Header().Get("ETag"))
+
+	rec = httptest.NewRecorder()
+	h.CommitTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", &opened.ID, ""))
+	require.Equal(t, http.StatusOK, rec.Code)
+	committedBody := rec.Body.String()
+	var committed models.RuntimeTransaction
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&committed))
+	require.Equal(t, models.TransactionStatusCommitted, committed.Status)
+	require.Contains(t, committedBody, `"closedTime":`)
+
+	batchBody := `{"ids":["` + opened.ID.String() + `","not-a-uuid","` + uuid.NewString() + `"]}`
+	rec = httptest.NewRecorder()
+	req := authedReq(http.MethodPost, "/v1/datasets/"+datasetID.String()+"/transactions:batchGet", batchBody, owner)
+	req = withRouteParam(req, "rid", datasetID.String())
+	h.BatchGetTransactions(rec, req)
+	require.Equal(t, http.StatusMultiStatus, rec.Code)
+	var items []models.BatchItemResult[models.RuntimeTransaction]
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&items))
+	require.Equal(t, []int{http.StatusOK, http.StatusBadRequest, http.StatusNotFound}, []int{items[0].Status, items[1].Status, items[2].Status})
+}
+
+func TestListTransactionsBeforeValidation(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	req := authedReq(http.MethodGet, "/v1/datasets/"+store.datasets[0].ID.String()+"/transactions?before=nope", "", owner)
+	req = withRouteParam(req, "rid", store.datasets[0].ID.String())
+	rec := httptest.NewRecorder()
+	h.ListTransactions(rec, req)
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+func TestIncrementalReadinessWarnsForUpdateDeleteAndShowsBoundaries(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	branchID := uuid.New()
+	start := time.Date(2026, 5, 14, 10, 0, 0, 0, time.UTC)
+	types := []models.TransactionType{
+		models.TransactionTypeSnapshot,
+		models.TransactionTypeAppend,
+		models.TransactionTypeUpdate,
+		models.TransactionTypeDelete,
+	}
+	for i, txType := range types {
+		id := uuid.New()
+		started := start.Add(time.Duration(i) * time.Minute)
+		committed := started.Add(time.Second)
+		store.runtimeTransactions[id] = models.RuntimeTransaction{
+			ID:          id,
+			DatasetID:   datasetID,
+			BranchID:    branchID,
+			BranchName:  "master",
+			TxType:      txType,
+			Status:      models.TransactionStatusCommitted,
+			Summary:     string(txType),
+			Metadata:    []byte(`{}`),
+			Providence:  []byte(`{}`),
+			StartedAt:   started,
+			CommittedAt: &committed,
+		}
+	}
+	h := &handlers.Handlers{Repo: store}
+	req := authedReq(http.MethodGet, "/v1/datasets/"+datasetID.String()+"/incremental-readiness?branch=master", "", owner)
+	req = withRouteParam(req, "rid", datasetID.String())
+	rec := httptest.NewRecorder()
+
+	h.GetIncrementalReadiness(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	body := rec.Body.String()
+	var out models.DatasetIncrementalReadiness
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&out))
+	require.Equal(t, models.IncrementalModeMixed, out.Mode)
+	require.False(t, out.IncrementalReady)
+	require.NotNil(t, out.FirstSnapshot)
+	require.NotNil(t, out.CurrentViewStart)
+	require.NotNil(t, out.CurrentViewEnd)
+	require.Equal(t, 4, out.TotalCommitted)
+	require.Equal(t, 1, out.TransactionCounts["UPDATE"])
+	require.Len(t, out.Warnings, 2)
+	require.Contains(t, body, "update_breaks_append_only")
+	require.Contains(t, body, "delete_breaks_append_only")
+	require.NotEmpty(t, out.ViewBoundaries)
+}
+
+func TestIcebergMetadataBridgeRoundTripsTableSnapshotSeparately(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	formatVersion := 2
+	replaceCount := 3
+	compactionCount := 1
+	h := &handlers.Handlers{Repo: store}
+
+	req := authedReq(http.MethodPut, "/v1/datasets/"+datasetID.String()+"/iceberg-metadata", `{
+		"table_rid":"ri.foundry.main.iceberg-table.orders",
+		"namespace":"warehouse.gold",
+		"table_name":"orders",
+		"table_uuid":"iceberg-table-uuid",
+		"format_version":2,
+		"current_iceberg_snapshot_id":"932419204791",
+		"current_metadata_location":"s3://warehouse/orders/metadata/v4.metadata.json",
+		"previous_metadata_location":"s3://warehouse/orders/metadata/v3.metadata.json",
+		"current_schema":{"schema-id":4,"fields":[{"id":1,"name":"order_id","type":"long","required":true}]},
+		"branch_schema_behavior":"per_branch",
+		"last_operation":"REPLACE_SNAPSHOT",
+		"replace_snapshot_count":3,
+		"compaction_count":1
+	}`, owner)
+	req = withRouteParam(req, "rid", datasetID.String())
+	rec := httptest.NewRecorder()
+
+	h.PutIcebergMetadata(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var saved models.DatasetIcebergMetadataBridge
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&saved))
+	require.Equal(t, "932419204791", saved.CurrentIcebergSnapshotID)
+	require.Equal(t, "per_branch", saved.BranchSchemaBehavior)
+	require.Equal(t, "REPLACE_SNAPSHOT", saved.Operations.LastOperation)
+	require.Equal(t, formatVersion, saved.FormatVersion)
+	require.Equal(t, replaceCount, saved.Operations.ReplaceSnapshotCount)
+	require.Equal(t, compactionCount, saved.Operations.CompactionCount)
+	require.NotContains(t, string(saved.CurrentSchema), "SNAPSHOT")
+
+	getReq := authedReq(http.MethodGet, "/v1/datasets/"+datasetID.String()+"/iceberg-metadata", "", owner)
+	getReq = withRouteParam(getReq, "rid", datasetID.String())
+	getRec := httptest.NewRecorder()
+
+	h.GetIcebergMetadata(getRec, getReq)
+	require.Equal(t, http.StatusOK, getRec.Code, getRec.Body.String())
+	var out models.DatasetIcebergMetadataBridge
+	require.NoError(t, json.NewDecoder(getRec.Body).Decode(&out))
+	require.Equal(t, saved.CurrentIcebergSnapshotID, out.CurrentIcebergSnapshotID)
+	require.Equal(t, "s3://warehouse/orders/metadata/v4.metadata.json", out.MetadataPointer.Current)
+	require.Equal(t, "s3://warehouse/orders/metadata/v3.metadata.json", out.MetadataPointer.Previous)
+	require.NotEmpty(t, out.FeatureGaps)
+	require.NotEmpty(t, out.Limitations)
+}
+
+func TestConcurrentTransactionsRejectedOnSameBranch(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	store.branches[datasetID] = []models.DatasetBranch{{ID: uuid.New(), DatasetID: datasetID, Name: "master", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}}
+	h := &handlers.Handlers{Repo: store}
+
+	rec := httptest.NewRecorder()
+	h.StartTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", nil, `{"type":"APPEND"}`))
+	require.Equal(t, http.StatusCreated, rec.Code)
+
+	rec = httptest.NewRecorder()
+	h.StartTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", nil, `{"type":"UPDATE"}`))
+	require.Equal(t, http.StatusConflict, rec.Code)
+	assert.Contains(t, rec.Body.String(), "BRANCH_HAS_OPEN_TRANSACTION")
+}
+
+func TestAbortTransactionAndCommitRequireOpenTransaction(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	store.branches[datasetID] = []models.DatasetBranch{{ID: uuid.New(), DatasetID: datasetID, Name: "master", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}}
+	h := &handlers.Handlers{Repo: store}
+
+	rec := httptest.NewRecorder()
+	h.StartTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", nil, `{"type":"DELETE"}`))
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var opened models.RuntimeTransaction
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&opened))
+
+	rec = httptest.NewRecorder()
+	h.AbortTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", &opened.ID, ""))
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	rec = httptest.NewRecorder()
+	h.AbortTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", &opened.ID, ""))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "TRANSACTION_NOT_OPEN")
+
+	rec = httptest.NewRecorder()
+	h.CommitTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", &opened.ID, ""))
+	require.Equal(t, http.StatusBadRequest, rec.Code)
+	require.Contains(t, rec.Body.String(), "TRANSACTION_NOT_OPEN")
+}
+
+func TestCommitTransactionRejectsUnknownDataset(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	h := &handlers.Handlers{Repo: store}
+	txnID := uuid.New()
+	req := authedReq(http.MethodPost, "/v1/datasets/"+uuid.NewString()+"/branches/master/transactions/"+txnID.String()+":commit", "", owner)
+	req = withRouteParam(req, "rid", uuid.NewString())
+	req = withRouteParam(req, "branch", "master")
+	req = withRouteParam(req, "txn", txnID.String())
+
+	rec := httptest.NewRecorder()
+	h.CommitTransaction(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+}
+
+func TestBranchOpenTransactionBlocksNewTransactionButAllowsChildBranch(t *testing.T) {
+	owner := uuid.New()
+	store := newFakeStore(owner)
+	datasetID := store.datasets[0].ID
+	masterID := uuid.New()
+	store.branches[datasetID] = []models.DatasetBranch{{ID: masterID, DatasetID: datasetID, Name: "master", Labels: []byte(`{}`), FallbackChain: []string{}, CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(), LastActivityAt: time.Now().UTC()}}
+	h := &handlers.Handlers{Repo: store}
+
+	rec := httptest.NewRecorder()
+	h.StartTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", nil, `{"type":"SNAPSHOT"}`))
+	require.Equal(t, http.StatusCreated, rec.Code)
+
+	rec = httptest.NewRecorder()
+	h.StartTransaction(rec, transactionReq(http.MethodPost, store, owner, "master", nil, `{"type":"APPEND"}`))
+	require.Equal(t, http.StatusConflict, rec.Code)
+
+	parent := "master"
+	body := `{"name":"child","parent_branch":"` + parent + `"}`
+	rec = httptest.NewRecorder()
+	req := authedReq(http.MethodPost, "/v1/datasets/ri.foundry.main.dataset."+datasetID.String()+"/branches", body, owner)
+	req = withRouteParam(req, "rid", "ri.foundry.main.dataset."+datasetID.String())
+	h.CreateBranch(rec, req)
+	require.Equal(t, http.StatusCreated, rec.Code)
+	var child models.RuntimeBranch
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&child))
+	require.Equal(t, "child", child.Name)
+	require.NotNil(t, child.ParentBranchID)
+	require.Equal(t, masterID, *child.ParentBranchID)
+}

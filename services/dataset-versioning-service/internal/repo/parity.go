@@ -1,0 +1,4246 @@
+package repo
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/openfoundry/openfoundry-go/services/dataset-versioning-service/internal/domain"
+	"github.com/openfoundry/openfoundry-go/services/dataset-versioning-service/internal/models"
+)
+
+var (
+	ErrNotFound           = errors.New("not found")
+	ErrPreconditionFailed = errors.New("precondition failed")
+	ErrInvalidTransition  = errors.New("invalid status transition")
+	ErrValidation         = errors.New("validation failed")
+)
+
+func nullableRaw(v models.JSONValue) any {
+	if len(v) == 0 {
+		return nil
+	}
+	return []byte(v)
+}
+
+func defaultRawObject(v models.JSONValue) []byte {
+	if len(v) == 0 {
+		return []byte(`{}`)
+	}
+	return []byte(v)
+}
+
+// Dataset model / metadata / markings / permissions / lineage / file index.
+func (r *Repo) GetCatalogFacets(ctx context.Context) (*models.CatalogFacets, error) {
+	tagRows, err := r.Pool.Query(ctx, `SELECT tag AS value, COUNT(*) AS count
+		FROM datasets, unnest(tags) AS tag
+		GROUP BY tag
+		ORDER BY count DESC, tag ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer tagRows.Close()
+	facets := &models.CatalogFacets{Tags: []models.CatalogTagFacet{}, Owners: []models.CatalogOwnerFacet{}}
+	for tagRows.Next() {
+		var tag models.CatalogTagFacet
+		if err := tagRows.Scan(&tag.Value, &tag.Count); err != nil {
+			return nil, err
+		}
+		facets.Tags = append(facets.Tags, tag)
+	}
+	if err := tagRows.Err(); err != nil {
+		return nil, err
+	}
+
+	ownerRows, err := r.Pool.Query(ctx, `SELECT owner_id, COUNT(*) AS count
+		FROM datasets
+		GROUP BY owner_id
+		ORDER BY count DESC, owner_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer ownerRows.Close()
+	for ownerRows.Next() {
+		var owner models.CatalogOwnerFacet
+		if err := ownerRows.Scan(&owner.OwnerID, &owner.Count); err != nil {
+			return nil, err
+		}
+		facets.Owners = append(facets.Owners, owner)
+	}
+	if err := ownerRows.Err(); err != nil {
+		return nil, err
+	}
+	return facets, nil
+}
+
+func (r *Repo) GetInternalDatasetMetadata(ctx context.Context, datasetID uuid.UUID) (*models.InternalDatasetMetadata, error) {
+	var out models.InternalDatasetMetadata
+	var storagePath string
+	err := r.Pool.QueryRow(ctx, `SELECT id, rid, name, format, tags, current_version, active_branch, owner_id,
+		parent_folder_rid, folder_path, project_id, project_rid, path, resource_visibility,
+		updated_at, storage_path
+		FROM datasets WHERE id = $1 AND deleted_at IS NULL`, datasetID).Scan(&out.ID, &out.RID, &out.Name, &out.Format, &out.Tags, &out.CurrentVersion, &out.ActiveBranch, &out.OwnerID, &out.ParentFolderRID, &out.FolderPath, &out.ProjectID, &out.ProjectRID, &out.Path, &out.ResourceVisibility, &out.UpdatedAt, &storagePath)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT marking_id FROM dataset_markings
+		WHERE dataset_rid = $1 AND source = 'direct'
+		ORDER BY marking_id`, storagePath)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out.Markings = []uuid.UUID{}
+	for rows.Next() {
+		var markingID uuid.UUID
+		if err := rows.Scan(&markingID); err != nil {
+			return nil, err
+		}
+		out.Markings = append(out.Markings, markingID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out.DisplayName = out.Name
+	out.Links = datasetLinks(out.ID)
+	return &out, nil
+}
+
+func (r *Repo) GetCatalogDataset(ctx context.Context, datasetID uuid.UUID) (*models.CatalogDataset, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT id, name, description, format, storage_path, size_bytes, row_count,
+		owner_id, tags, current_version, active_branch, metadata, health_status, current_view_id,
+		rid, parent_folder_rid, folder_path, project_id, project_rid, path, resource_visibility,
+		deleted_at, created_at, updated_at FROM datasets WHERE id = $1 AND deleted_at IS NULL`, datasetID)
+	v, err := scanCatalogDataset(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return v, err
+}
+
+func (r *Repo) PatchDatasetMetadata(ctx context.Context, datasetID uuid.UUID, body *models.DatasetMetadataPatch) (*models.CatalogDataset, error) {
+	current, err := r.GetCatalogDataset(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil {
+		return nil, ErrNotFound
+	}
+	name := current.Name
+	if body.Name != nil {
+		name = strings.TrimSpace(*body.Name)
+	} else if body.DisplayName != nil {
+		name = strings.TrimSpace(*body.DisplayName)
+	}
+	parentFolderRID := current.ParentFolderRID
+	if next := firstNonEmpty(body.ParentFolderRID, body.ParentFolderRid); next != "" {
+		parentFolderRID = next
+	}
+	folderPath := current.FolderPath
+	if body.FolderPath != nil {
+		folderPath = normalizeFolderPath(*body.FolderPath)
+	}
+	projectID := current.ProjectID
+	if next := firstNonEmpty(body.ProjectID); next != "" {
+		projectID = next
+	}
+	projectRID := current.ProjectRID
+	if next := firstNonEmpty(body.ProjectRID); next != "" {
+		projectRID = next
+	}
+	visibility := current.ResourceVisibility
+	if next := firstNonEmpty(body.ResourceVisibility, body.Visibility); next != "" {
+		visibility = strings.ToLower(next)
+	}
+	resourcePath := current.Path
+	if body.Path != nil {
+		if normalized := normalizeResourcePath(*body.Path); normalized != "" {
+			resourcePath = normalized
+			folderPath = parentPath(normalized)
+		}
+	} else if body.Name != nil || body.DisplayName != nil || body.FolderPath != nil {
+		resourcePath = BuildDatasetResourcePath(folderPath, name)
+	}
+	row := r.Pool.QueryRow(ctx, `UPDATE datasets SET
+		name = $2,
+		description = COALESCE($3, description),
+		owner_id = COALESCE($4, owner_id),
+		tags = COALESCE($5, tags),
+		format = COALESCE($6, format),
+		metadata = COALESCE($7::jsonb, metadata),
+		health_status = COALESCE($8, health_status),
+		current_view_id = COALESCE($9, current_view_id),
+		parent_folder_rid = $10,
+		folder_path = $11,
+		project_id = $12,
+		project_rid = $13,
+		path = $14,
+		resource_visibility = $15,
+		updated_at = NOW()
+		WHERE id = $1 AND deleted_at IS NULL
+		RETURNING id, name, description, format, storage_path, size_bytes, row_count,
+		owner_id, tags, current_version, active_branch, metadata, health_status, current_view_id,
+		rid, parent_folder_rid, folder_path, project_id, project_rid, path, resource_visibility,
+		deleted_at, created_at, updated_at`, datasetID, name, body.Description, body.OwnerID, body.Tags, body.Format,
+		nullableRaw(body.Metadata), body.HealthStatus, body.CurrentViewID,
+		parentFolderRID, folderPath, projectID, projectRID, resourcePath, visibility)
+	v, err := scanCatalogDataset(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(body.Schema) > 0 {
+		if _, err := r.Pool.Exec(ctx, `INSERT INTO dataset_schemas (id, dataset_id, fields)
+			VALUES ($1, $2, $3::jsonb)
+			ON CONFLICT (dataset_id) DO UPDATE SET fields = EXCLUDED.fields, created_at = NOW()`, uuid.New(), datasetID, []byte(body.Schema)); err != nil {
+			return nil, err
+		}
+	}
+	return v, nil
+}
+
+func (r *Repo) ListDatasetMarkings(ctx context.Context, datasetID uuid.UUID) ([]models.EffectiveMarking, error) {
+	datasetRID := datasetID.String()
+	rows, err := r.Pool.Query(ctx, `SELECT marking_id, source, inherited_from FROM dataset_markings
+		WHERE dataset_rid = $1 ORDER BY source, marking_id, inherited_from`, datasetRID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.EffectiveMarking{}
+	for rows.Next() {
+		var id uuid.UUID
+		var source string
+		var inheritedFrom *string
+		if err := rows.Scan(&id, &source, &inheritedFrom); err != nil {
+			return nil, err
+		}
+		markingSource := models.MarkingReason{Kind: source}
+		if source == "inherited_from_upstream" {
+			markingSource.UpstreamRID = inheritedFrom
+		}
+		out = append(out, models.EffectiveMarking{ID: id, Source: markingSource})
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ReplaceDatasetMarkings(ctx context.Context, datasetID uuid.UUID, markings []uuid.UUID, appliedBy uuid.UUID) error {
+	datasetRID := datasetID.String()
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM dataset_markings WHERE dataset_rid = $1 AND source = 'direct'`, datasetRID); err != nil {
+		return err
+	}
+	for _, markingID := range markings {
+		if _, err := tx.Exec(ctx, `INSERT INTO dataset_markings (dataset_rid, marking_id, source, applied_by)
+			VALUES ($1, $2, 'direct', $3) ON CONFLICT DO NOTHING`, datasetRID, markingID, appliedBy); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repo) ListDatasetPermissions(ctx context.Context, datasetID uuid.UUID) ([]models.DatasetPermissionEdge, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, dataset_id, principal_kind, principal_id, role, actions,
+		source, inherited_from, created_at, updated_at FROM dataset_permission_edges WHERE dataset_id = $1
+		ORDER BY source, principal_kind, principal_id, role`, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetPermissionEdge{}
+	for rows.Next() {
+		v, err := scanPermission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ReplaceDatasetPermissions(ctx context.Context, datasetID uuid.UUID, permissions []models.PutDatasetPermissionEdge) error {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `DELETE FROM dataset_permission_edges WHERE dataset_id = $1`, datasetID); err != nil {
+		return err
+	}
+	for _, p := range permissions {
+		source := "direct"
+		if p.Source != nil && *p.Source != "" {
+			source = *p.Source
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO dataset_permission_edges
+			(id, dataset_id, principal_kind, principal_id, role, actions, source, inherited_from)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			uuid.New(), datasetID, p.PrincipalKind, p.PrincipalID, p.Role, p.Actions, source, p.InheritedFrom)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repo) ListDatasetLineageLinks(ctx context.Context, datasetID uuid.UUID) ([]models.DatasetLineageLink, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, dataset_id, direction, target_rid, target_kind, relation_kind,
+		pipeline_id, workflow_id, metadata, created_at, updated_at FROM dataset_lineage_links WHERE dataset_id = $1
+		ORDER BY direction, target_rid`, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetLineageLink{}
+	for rows.Next() {
+		v, err := scanLineageLink(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ReplaceDatasetLineageLinks(ctx context.Context, datasetID uuid.UUID, links []models.PutDatasetLineageLink) error {
+	if _, err := r.Pool.Exec(ctx, `DELETE FROM dataset_lineage_links WHERE dataset_id = $1`, datasetID); err != nil {
+		return err
+	}
+	for _, l := range links {
+		targetKind := "dataset"
+		if l.TargetKind != nil && *l.TargetKind != "" {
+			targetKind = *l.TargetKind
+		}
+		relationKind := "derives_from"
+		if l.RelationKind != nil && *l.RelationKind != "" {
+			relationKind = *l.RelationKind
+		}
+		_, err := r.Pool.Exec(ctx, `INSERT INTO dataset_lineage_links
+			(id, dataset_id, direction, target_rid, target_kind, relation_kind, pipeline_id, workflow_id, metadata)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb)
+			ON CONFLICT (dataset_id, direction, target_rid, relation_kind) DO UPDATE
+			SET target_kind = EXCLUDED.target_kind, pipeline_id = EXCLUDED.pipeline_id,
+			workflow_id = EXCLUDED.workflow_id, metadata = EXCLUDED.metadata, updated_at = NOW()`,
+			uuid.New(), datasetID, l.Direction, l.TargetRID, targetKind, relationKind, l.PipelineID, l.WorkflowID, defaultRawObject(l.Metadata))
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Repo) ListDatasetFileIndex(ctx context.Context, datasetID uuid.UUID) ([]models.DatasetFileIndexEntry, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, dataset_id, path, storage_path, entry_type, size_bytes,
+		content_type, metadata, last_modified, created_at, updated_at FROM dataset_file_index WHERE dataset_id = $1 ORDER BY path`, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetFileIndexEntry{}
+	for rows.Next() {
+		v, err := scanFileIndexEntry(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ReplaceDatasetFileIndex(ctx context.Context, datasetID uuid.UUID, files []models.PutDatasetFileIndexEntry) error {
+	if _, err := r.Pool.Exec(ctx, `DELETE FROM dataset_file_index WHERE dataset_id = $1`, datasetID); err != nil {
+		return err
+	}
+	for _, f := range files {
+		entryType := "file"
+		if f.EntryType != nil && *f.EntryType != "" {
+			entryType = *f.EntryType
+		}
+		size := int64(0)
+		if f.SizeBytes != nil {
+			size = *f.SizeBytes
+		}
+		_, err := r.Pool.Exec(ctx, `INSERT INTO dataset_file_index
+			(id, dataset_id, path, storage_path, entry_type, size_bytes, content_type, metadata, last_modified)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9)
+			ON CONFLICT (dataset_id, path) DO UPDATE SET storage_path = EXCLUDED.storage_path,
+			entry_type = EXCLUDED.entry_type, size_bytes = EXCLUDED.size_bytes, content_type = EXCLUDED.content_type,
+			metadata = EXCLUDED.metadata, last_modified = EXCLUDED.last_modified, updated_at = NOW()`,
+			uuid.New(), datasetID, f.Path, f.StoragePath, entryType, size, f.ContentType, defaultRawObject(f.Metadata), f.LastModified)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Repo) ListActiveRuntimeBranches(ctx context.Context, datasetID uuid.UUID) ([]models.RuntimeBranch, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at
+		FROM dataset_branches WHERE dataset_id = $1 AND deleted_at IS NULL AND archived_at IS NULL
+		ORDER BY parent_branch_id NULLS FIRST, name ASC`, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RuntimeBranch{}
+	for rows.Next() {
+		v, err := scanRuntimeBranch(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func parseTransactionRID(input string) (uuid.UUID, error) {
+	trimmed := strings.TrimSpace(input)
+	trimmed = strings.TrimPrefix(trimmed, "ri.foundry.main.transaction.")
+	return uuid.Parse(trimmed)
+}
+
+func (r *Repo) CreateRuntimeBranch(ctx context.Context, datasetID uuid.UUID, body *models.CreateBranchBody, actor uuid.UUID) (*models.RuntimeBranch, error) {
+	name, err := normalizeBranchName(body.Name)
+	if err != nil {
+		return nil, err
+	}
+	var datasetRID string
+	if err := r.Pool.QueryRow(ctx, `SELECT rid FROM datasets WHERE id = $1`, datasetID).Scan(&datasetRID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	var parentID *uuid.UUID
+	var headID *uuid.UUID
+	var createdFrom *uuid.UUID
+	fallback := body.FallbackChain
+	if body.Source != nil && body.Source.AsRoot != nil && *body.Source.AsRoot {
+		var exists bool
+		if err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dataset_branches WHERE dataset_id = $1 AND deleted_at IS NULL)`, datasetID).Scan(&exists); err != nil {
+			return nil, err
+		}
+		if exists {
+			return nil, fmt.Errorf("%w: root branch already exists", ErrConflict)
+		}
+	} else if body.Source != nil && body.Source.FromTransactionRID != nil && strings.TrimSpace(*body.Source.FromTransactionRID) != "" {
+		txnID, err := parseTransactionRID(*body.Source.FromTransactionRID)
+		if err != nil {
+			return nil, fmt.Errorf("%w: invalid transaction rid", ErrValidation)
+		}
+		var status, branchName string
+		var branchID uuid.UUID
+		if err := r.Pool.QueryRow(ctx, `SELECT id, branch_id, branch_name, status FROM dataset_transactions WHERE dataset_id = $1 AND id = $2`, datasetID, txnID).Scan(&createdFrom, &branchID, &branchName, &status); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		if status != string(models.TransactionStatusCommitted) {
+			return nil, fmt.Errorf("%w: source transaction must be COMMITTED", ErrValidation)
+		}
+		parentID = &branchID
+		headID = &txnID
+		if len(fallback) == 0 {
+			fallback = []string{branchName}
+		}
+	} else {
+		parentName := ""
+		if body.Source != nil && body.Source.FromBranch != nil {
+			parentName = strings.TrimSpace(*body.Source.FromBranch)
+		}
+		if parentName == "" && body.ParentBranch != nil {
+			parentName = strings.TrimSpace(*body.ParentBranch)
+		}
+		if parentName != "" {
+			parent, err := r.GetRuntimeBranch(ctx, datasetID, parentName)
+			if err != nil {
+				return nil, err
+			}
+			parentID = &parent.ID
+			headID = parent.HeadTransactionID
+			createdFrom = parent.HeadTransactionID
+			if len(fallback) == 0 {
+				fallback = []string{parent.Name}
+			}
+		} else {
+			var exists bool
+			if err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dataset_branches WHERE dataset_id = $1 AND deleted_at IS NULL)`, datasetID).Scan(&exists); err != nil {
+				return nil, err
+			}
+			if exists {
+				return nil, fmt.Errorf("%w: parent_branch or source is required", ErrValidation)
+			}
+		}
+	}
+	labels := defaultRawObject(body.Labels)
+	desc := ""
+	if body.Description != nil {
+		desc = *body.Description
+	}
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_branches
+		(id, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id, created_from_transaction_id,
+		description, created_by, labels, fallback_chain)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11)
+		RETURNING id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at`,
+		uuid.New(), datasetID, datasetRID, name, parentID, headID, createdFrom, desc, actor, labels, fallback)
+	v, err := scanRuntimeBranch(row)
+	if IsConflict(err) {
+		return nil, ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	if parentID != nil {
+		_, _ = r.Pool.Exec(ctx, `INSERT INTO branch_markings_snapshot (branch_id, marking_id, source, set_by)
+			SELECT $1, marking_id, 'PARENT', $2 FROM branch_markings_snapshot WHERE branch_id = $3
+			ON CONFLICT (branch_id, marking_id) DO NOTHING`, v.ID, actor, *parentID)
+	}
+	return v, nil
+}
+
+// Branches, transactions and fallbacks.
+func (r *Repo) DeleteBranchReparentChildren(ctx context.Context, datasetID uuid.UUID, branch string, reparentTo *uuid.UUID) error {
+	row, err := r.GetBranch(ctx, datasetID, branch)
+	if err != nil {
+		return err
+	}
+	if row == nil {
+		return ErrNotFound
+	}
+	if row.IsDefault || row.ParentBranchID == nil {
+		return fmt.Errorf("%w: cannot delete root/default branch", ErrValidation)
+	}
+	if err := r.ensureBranchDeletable(ctx, datasetID, row.ID, row.Name, row.ParentBranchID, row.IsDefault); err != nil {
+		return err
+	}
+	if _, err := r.Pool.Exec(ctx, `UPDATE dataset_branches SET parent_branch_id = $3, updated_at = NOW()
+		WHERE dataset_id = $1 AND parent_branch_id = $2 AND deleted_at IS NULL`, datasetID, row.ID, reparentTo); err != nil {
+		return err
+	}
+	cmd, err := r.Pool.Exec(ctx, `UPDATE dataset_branches SET deleted_at = NOW(), updated_at = NOW()
+		WHERE id = $1 AND deleted_at IS NULL`, row.ID)
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repo) parentNameAndRID(ctx context.Context, parentID *uuid.UUID) (*string, *string, error) {
+	if parentID == nil {
+		return nil, nil, nil
+	}
+	var name string
+	if err := r.Pool.QueryRow(ctx, `SELECT name FROM dataset_branches WHERE id = $1 AND deleted_at IS NULL`, *parentID).Scan(&name); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	rid := "ri.foundry.main.branch." + parentID.String()
+	return &name, &rid, nil
+}
+
+func (r *Repo) directChildren(ctx context.Context, branchID uuid.UUID) ([]struct {
+	ID   uuid.UUID
+	Name string
+}, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, name FROM dataset_branches WHERE parent_branch_id = $1 AND deleted_at IS NULL ORDER BY name`, branchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []struct {
+		ID   uuid.UUID
+		Name string
+	}{}
+	for rows.Next() {
+		var v struct {
+			ID   uuid.UUID
+			Name string
+		}
+		if err := rows.Scan(&v.ID, &v.Name); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) PreviewDeleteBranch(ctx context.Context, datasetID uuid.UUID, branch string) (*models.BranchDeletePreview, error) {
+	target, err := r.GetRuntimeBranch(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	children, err := r.directChildren(ctx, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	parentName, parentRID, err := r.parentNameAndRID(ctx, target.ParentBranchID)
+	if err != nil {
+		return nil, err
+	}
+	items := []models.BranchDeleteChildReparent{}
+	for _, child := range children {
+		items = append(items, models.BranchDeleteChildReparent{Branch: child.Name, BranchRID: "ri.foundry.main.branch." + child.ID.String(), NewParent: parentName, NewParentRID: parentRID})
+	}
+	var head any
+	if target.HeadTransactionID != nil {
+		head = map[string]any{"id": *target.HeadTransactionID, "rid": "ri.foundry.main.transaction." + target.HeadTransactionID.String()}
+	}
+	return &models.BranchDeletePreview{Branch: target.Name, BranchRID: target.RID, CurrentParent: parentName, CurrentParentRID: parentRID, ChildrenToReparent: items, TransactionsPreserved: true, HeadTransaction: head}, nil
+}
+
+func (r *Repo) DeleteRuntimeBranch(ctx context.Context, datasetID uuid.UUID, branch string) (*models.BranchDeleteResponse, error) {
+	if _, err := normalizeBranchName(branch); err != nil {
+		return nil, err
+	}
+	target, err := r.GetRuntimeBranch(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if err := r.ensureBranchDeletable(ctx, datasetID, target.ID, target.Name, target.ParentBranchID, false); err != nil {
+		return nil, err
+	}
+	children, err := r.directChildren(ctx, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	parentName, parentRID, err := r.parentNameAndRID(ctx, target.ParentBranchID)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches SET parent_branch_id = $2, updated_at = NOW() WHERE parent_branch_id = $1 AND deleted_at IS NULL`, target.ID, target.ParentBranchID); err != nil {
+		return nil, err
+	}
+	cmd, err := tx.Exec(ctx, `UPDATE dataset_branches SET deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL`, target.ID)
+	if err != nil {
+		return nil, err
+	}
+	if cmd.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	_, _ = tx.Exec(ctx, `INSERT INTO outbox.events (event_id, aggregate, aggregate_id, payload, topic, created_at) VALUES ($1,'dataset_branch',$2,$3::jsonb,'branch.deleted',NOW()) ON CONFLICT (event_id) DO NOTHING`, uuid.New(), target.ID.String(), []byte(`{}`))
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	items := []models.BranchDeleteChildReparent{}
+	for _, child := range children {
+		items = append(items, models.BranchDeleteChildReparent{ChildBranch: child.Name, ChildBranchRID: "ri.foundry.main.branch." + child.ID.String(), NewParent: parentName, NewParentRID: parentRID})
+	}
+	return &models.BranchDeleteResponse{Branch: target.Name, BranchRID: target.RID, Reparented: items}, nil
+}
+
+func (r *Repo) ensureBranchDeletable(ctx context.Context, datasetID uuid.UUID, branchID uuid.UUID, branchName string, parentBranchID *uuid.UUID, isDefault bool) error {
+	if parentBranchID == nil || isDefault {
+		return fmt.Errorf("%w: cannot delete root/default branch", ErrPreconditionFailed)
+	}
+	var activeBranch string
+	if err := r.Pool.QueryRow(ctx, `SELECT active_branch FROM datasets WHERE id = $1 AND deleted_at IS NULL`, datasetID).Scan(&activeBranch); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if strings.TrimSpace(activeBranch) == branchName {
+		return fmt.Errorf("%w: cannot delete active dataset branch", ErrPreconditionFailed)
+	}
+	var retentionPolicy string
+	var hasOpen bool
+	if err := r.Pool.QueryRow(ctx, `SELECT retention_policy,
+		EXISTS(SELECT 1 FROM dataset_transactions WHERE branch_id = $1 AND status = 'OPEN')
+		FROM dataset_branches WHERE id = $1 AND dataset_id = $2 AND deleted_at IS NULL`, branchID, datasetID).Scan(&retentionPolicy, &hasOpen); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if retentionPolicy == string(models.RetentionPolicyForever) {
+		return fmt.Errorf("%w: cannot delete FOREVER retention branch", ErrPreconditionFailed)
+	}
+	if hasOpen {
+		return fmt.Errorf("%w: cannot delete branch with OPEN transaction", ErrPreconditionFailed)
+	}
+	return nil
+}
+
+func (r *Repo) ReparentRuntimeBranch(ctx context.Context, datasetID uuid.UUID, branch string, newParent *string) (*models.RuntimeBranch, error) {
+	target, err := r.GetRuntimeBranch(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	var newParentID *uuid.UUID
+	if newParent != nil && strings.TrimSpace(*newParent) != "" {
+		parent, err := r.GetRuntimeBranch(ctx, datasetID, strings.TrimSpace(*newParent))
+		if err != nil {
+			return nil, err
+		}
+		if parent.ID == target.ID {
+			return nil, fmt.Errorf("%w: a branch cannot be its own parent", ErrValidation)
+		}
+		newParentID = &parent.ID
+	}
+	row := r.Pool.QueryRow(ctx, `UPDATE dataset_branches SET parent_branch_id = $2, updated_at = NOW() WHERE id = $1
+		RETURNING id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id, created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at`, target.ID, newParentID)
+	return scanRuntimeBranch(row)
+}
+
+func (r *Repo) RollbackBranch(ctx context.Context, datasetID uuid.UUID, branch string, body *models.RollbackBody, actor uuid.UUID) (map[string]any, error) {
+	if body == nil || body.TransactionID == uuid.Nil {
+		return nil, fmt.Errorf("%w: transaction_id is required", ErrValidation)
+	}
+	target, err := r.GetRuntimeBranch(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	if target.HeadTransactionID != nil && *target.HeadTransactionID == body.TransactionID {
+		return nil, fmt.Errorf("%w: branch is already at the requested transaction", ErrPreconditionFailed)
+	}
+	var status string
+	var targetStarted time.Time
+	var targetCommitted *time.Time
+	if err := r.Pool.QueryRow(ctx, `SELECT status, started_at, committed_at FROM dataset_transactions WHERE dataset_id = $1 AND branch_id = $2 AND id = $3`, datasetID, target.ID, body.TransactionID).Scan(&status, &targetStarted, &targetCommitted); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if status != string(models.TransactionStatusCommitted) {
+		return nil, fmt.Errorf("%w: rollback target must be COMMITTED", ErrValidation)
+	}
+	targetClosed := targetStarted
+	if targetCommitted != nil {
+		targetClosed = *targetCommitted
+	}
+	targetView, err := r.computeViewAt(ctx, datasetID, target.Name, viewCutoff{TransactionID: &body.TransactionID})
+	if err != nil {
+		return nil, err
+	}
+	summary := "rollback"
+	if body.Summary != nil {
+		summary = *body.Summary
+	}
+	providence, err := models.MarshalJSONValue(map[string]any{
+		"source":                 "dataset_rollback",
+		"rollback":               true,
+		"target_transaction_id":  body.TransactionID.String(),
+		"target_transaction_rid": models.TransactionRID(body.TransactionID),
+		"requested_by":           actor.String(),
+		"requested_at":           time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return nil, err
+	}
+	txn, err := r.StartTransaction(ctx, datasetID, target.ID, target.Name, models.TransactionTypeSnapshot, summary, providence, actor)
+	if err != nil {
+		return nil, err
+	}
+	committedRollback := false
+	defer func() {
+		if !committedRollback {
+			_ = r.AbortTransaction(ctx, datasetID, txn.ID)
+		}
+	}()
+	staged := make([]models.StageTransactionFile, 0, len(targetView.Files))
+	for _, file := range targetView.Files {
+		staged = append(staged, models.StageTransactionFile{
+			LogicalPath:  file.LogicalPath,
+			PhysicalPath: file.PhysicalPath,
+			SizeBytes:    file.SizeBytes,
+			Operation:    models.FileOperationAdd,
+		})
+	}
+	if err := r.StageTransactionFiles(ctx, datasetID, txn.ID, staged); err != nil {
+		return nil, err
+	}
+	metadata, err := models.MarshalJSONValue(map[string]any{
+		"rollback":                        true,
+		"rollback_target_transaction_id":  body.TransactionID.String(),
+		"rollback_target_transaction_rid": models.TransactionRID(body.TransactionID),
+		"rollback_target_file_count":      targetView.FileCount,
+		"rollback_target_size_bytes":      targetView.SizeBytes,
+		"rollback_requested_by":           actor.String(),
+		"rollback_requested_at":           time.Now().UTC().Format(time.RFC3339Nano),
+		"force_snapshot_on_next_build":    body.ForceSnapshotOnNextBuild != nil && *body.ForceSnapshotOnNextBuild,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := r.MergeTransactionMetadata(ctx, datasetID, txn.ID, metadata); err != nil {
+		return nil, err
+	}
+	if err := r.CommitTransaction(ctx, datasetID, txn.ID); err != nil {
+		return nil, err
+	}
+	committedRollback = true
+	committed, _ := r.GetRuntimeTransaction(ctx, datasetID, txn.ID)
+	rollbackClosed := time.Now().UTC()
+	if committed != nil && committed.CommittedAt != nil {
+		rollbackClosed = *committed.CommittedAt
+	}
+	rolledBack, err := r.markRolledBackTransactions(ctx, datasetID, target.ID, body.TransactionID, txn.ID, targetClosed, rollbackClosed)
+	if err != nil {
+		return nil, err
+	}
+	forceSnapshot := body.ForceSnapshotOnNextBuild != nil && *body.ForceSnapshotOnNextBuild
+	if forceSnapshot {
+		if _, err := r.ForceSnapshotOnNextBuild(ctx, datasetID, target.Name, &models.ForceSnapshotBody{Summary: body.Summary}, actor); err != nil {
+			return nil, err
+		}
+	}
+	return map[string]any{
+		"transaction":                  committed,
+		"transaction_rid":              models.TransactionRID(txn.ID),
+		"view":                         map[string]any{"branch": branch, "file_count": targetView.FileCount, "size_bytes": targetView.SizeBytes, "head_transaction_id": body.TransactionID, "head_transaction_rid": models.TransactionRID(body.TransactionID)},
+		"rolled_back_transaction_ids":  rolledBack,
+		"force_snapshot_on_next_build": forceSnapshot,
+	}, nil
+}
+
+func (r *Repo) markRolledBackTransactions(ctx context.Context, datasetID uuid.UUID, branchID uuid.UUID, targetTxnID uuid.UUID, rollbackTxnID uuid.UUID, targetClosed time.Time, rollbackClosed time.Time) ([]string, error) {
+	payload, err := json.Marshal(map[string]any{
+		"rolled_back":                     true,
+		"rolled_back_at":                  rollbackClosed.UTC().Format(time.RFC3339Nano),
+		"rolled_back_by_transaction_id":   rollbackTxnID.String(),
+		"rolled_back_by_transaction_rid":  models.TransactionRID(rollbackTxnID),
+		"rollback_target_transaction_id":  targetTxnID.String(),
+		"rollback_target_transaction_rid": models.TransactionRID(targetTxnID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := r.Pool.Query(ctx, `UPDATE dataset_transactions
+		SET metadata = metadata || $7::jsonb
+		WHERE dataset_id = $1
+		  AND branch_id = $2
+		  AND id <> $3
+		  AND id <> $4
+		  AND status = 'COMMITTED'
+		  AND COALESCE(committed_at, started_at) > $5
+		  AND COALESCE(committed_at, started_at) <= $6
+		RETURNING id`, datasetID, branchID, targetTxnID, rollbackTxnID, targetClosed, rollbackClosed, payload)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id.String())
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ForceSnapshotOnNextBuild(ctx context.Context, datasetID uuid.UUID, branch string, body *models.ForceSnapshotBody, actor uuid.UUID) (*models.RuntimeBranch, error) {
+	target, err := r.GetRuntimeBranch(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	summary := ""
+	if body != nil && body.Summary != nil {
+		summary = strings.TrimSpace(*body.Summary)
+	}
+	labels, err := json.Marshal(map[string]any{
+		"force_snapshot_on_next_build": true,
+		"force_snapshot_requested_at":  time.Now().UTC().Format(time.RFC3339Nano),
+		"force_snapshot_requested_by":  actor.String(),
+		"force_snapshot_summary":       summary,
+	})
+	if err != nil {
+		return nil, err
+	}
+	row := r.Pool.QueryRow(ctx, `UPDATE dataset_branches
+		SET labels = labels || $3::jsonb, updated_at = NOW()
+		WHERE id = $1 AND dataset_id = $2 AND deleted_at IS NULL AND archived_at IS NULL
+		RETURNING id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id, created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at`, target.ID, datasetID, labels)
+	return scanRuntimeBranch(row)
+}
+
+func (r *Repo) ConsumeForceSnapshotOnNextBuild(ctx context.Context, datasetID uuid.UUID, branchID uuid.UUID, transactionID uuid.UUID) error {
+	labels, err := json.Marshal(map[string]any{
+		"last_forced_snapshot_transaction_id":  transactionID.String(),
+		"last_forced_snapshot_transaction_rid": models.TransactionRID(transactionID),
+		"last_forced_snapshot_at":              time.Now().UTC().Format(time.RFC3339Nano),
+	})
+	if err != nil {
+		return err
+	}
+	_, err = r.Pool.Exec(ctx, `UPDATE dataset_branches
+		SET labels = (((((labels - 'force_snapshot_on_next_build') - 'force_snapshot_requested_at') - 'force_snapshot_requested_by') - 'force_snapshot_summary') || $3::jsonb),
+		    updated_at = NOW()
+		WHERE dataset_id = $1
+		  AND id = $2
+		  AND labels->>'force_snapshot_on_next_build' = 'true'`, datasetID, branchID, labels)
+	return err
+}
+
+func (r *Repo) BranchAncestry(ctx context.Context, datasetID uuid.UUID, branch string) ([]models.RuntimeBranch, error) {
+	rows, err := r.Pool.Query(ctx, `WITH RECURSIVE ancestry AS (
+		SELECT id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at, 0 AS depth
+		FROM dataset_branches WHERE dataset_id = $1 AND name = $2 AND deleted_at IS NULL
+		UNION ALL
+		SELECT p.id, p.rid, p.dataset_id, p.dataset_rid, p.name, p.parent_branch_id, p.head_transaction_id,
+		p.created_from_transaction_id, p.last_activity_at, p.labels, p.fallback_chain, p.created_at, p.updated_at, a.depth + 1
+		FROM dataset_branches p JOIN ancestry a ON a.parent_branch_id = p.id WHERE p.deleted_at IS NULL)
+		SELECT id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at FROM ancestry ORDER BY depth`, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RuntimeBranch{}
+	for rows.Next() {
+		v, err := scanRuntimeBranch(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, ErrNotFound
+	}
+	return out, nil
+}
+
+func (r *Repo) UpdateBranchRetention(ctx context.Context, datasetID uuid.UUID, branch string, policy models.RetentionPolicy, ttlDays *int32) (*models.RuntimeBranch, error) {
+	row := r.Pool.QueryRow(ctx, `UPDATE dataset_branches SET retention_policy = $3, retention_ttl_days = $4, updated_at = NOW()
+		WHERE dataset_id = $1 AND name = $2 AND deleted_at IS NULL
+		RETURNING id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at`, datasetID, branch, policy, ttlDays)
+	v, err := scanRuntimeBranch(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return v, err
+}
+
+func (r *Repo) RestoreBranch(ctx context.Context, datasetID uuid.UUID, branch string) (*models.RuntimeBranch, error) {
+	row := r.Pool.QueryRow(ctx, `UPDATE dataset_branches SET deleted_at = NULL, archived_at = NULL,
+		archive_grace_until = NULL, updated_at = NOW() WHERE dataset_id = $1 AND name = $2
+		RETURNING id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at`, datasetID, branch)
+	v, err := scanRuntimeBranch(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return v, err
+}
+
+func (r *Repo) ListBranchMarkings(ctx context.Context, branchID uuid.UUID) ([]models.BranchMarking, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT branch_id, marking_id, source FROM branch_markings_snapshot WHERE branch_id = $1 ORDER BY marking_id`, branchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.BranchMarking{}
+	for rows.Next() {
+		var v models.BranchMarking
+		if err := rows.Scan(&v.BranchID, &v.MarkingID, &v.Source); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ListFallbacks(ctx context.Context, branchID uuid.UUID) ([]models.RuntimeFallbackEntry, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT position, fallback_branch_name FROM dataset_branch_fallbacks WHERE branch_id = $1 ORDER BY position`, branchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RuntimeFallbackEntry{}
+	for rows.Next() {
+		var v models.RuntimeFallbackEntry
+		if err := rows.Scan(&v.Position, &v.FallbackBranchName); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ReplaceFallbacks(ctx context.Context, branchID uuid.UUID, fallbackNames []string) error {
+	var datasetID uuid.UUID
+	var targetName string
+	if err := r.Pool.QueryRow(ctx, `SELECT dataset_id, name FROM dataset_branches WHERE id = $1 AND deleted_at IS NULL AND archived_at IS NULL`, branchID).Scan(&datasetID, &targetName); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+
+	normalized := make([]string, 0, len(fallbackNames))
+	seen := map[string]struct{}{}
+	for _, name := range fallbackNames {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			return fmt.Errorf("%w: fallback chain entries must be non-empty", ErrValidation)
+		}
+		if trimmed == targetName {
+			return fmt.Errorf("%w: fallback chain cannot reference the branch itself", ErrValidation)
+		}
+		if _, ok := seen[trimmed]; ok {
+			return fmt.Errorf("%w: fallback chain cannot contain duplicate branches", ErrValidation)
+		}
+		seen[trimmed] = struct{}{}
+		normalized = append(normalized, trimmed)
+	}
+
+	var cycle bool
+	if err := r.Pool.QueryRow(ctx, `WITH RECURSIVE fallback_walk(name) AS (
+		SELECT unnest($3::text[])
+		UNION
+		SELECT f.fallback_branch_name
+		FROM fallback_walk w
+		JOIN dataset_branches b ON b.dataset_id = $1 AND b.name = w.name AND b.deleted_at IS NULL AND b.archived_at IS NULL
+		JOIN dataset_branch_fallbacks f ON f.branch_id = b.id
+	)
+	SELECT EXISTS(SELECT 1 FROM fallback_walk WHERE name = $2)`, datasetID, targetName, normalized).Scan(&cycle); err != nil {
+		return err
+	}
+	if cycle {
+		return fmt.Errorf("%w: fallback chain contains a cycle", ErrValidation)
+	}
+
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `DELETE FROM dataset_branch_fallbacks WHERE branch_id = $1`, branchID); err != nil {
+		return err
+	}
+	for i, name := range normalized {
+		if _, err := tx.Exec(ctx, `INSERT INTO dataset_branch_fallbacks (branch_id, position, fallback_branch_name)
+			VALUES ($1, $2, $3)`, branchID, int32(i), name); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches SET fallback_chain = $2, updated_at = NOW() WHERE id = $1`, branchID, normalized); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repo) StartTransaction(ctx context.Context, datasetID uuid.UUID, branchID uuid.UUID, branchName string, txType models.TransactionType, summary string, providence models.JSONValue, startedBy uuid.UUID) (*models.RuntimeTransaction, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	var openExists bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dataset_transactions WHERE branch_id = $1 AND status = 'OPEN')`, branchID).Scan(&openExists); err != nil {
+		return nil, err
+	}
+	if openExists {
+		return nil, ErrConflict
+	}
+	txnID := uuid.New()
+	row := tx.QueryRow(ctx, `INSERT INTO dataset_transactions
+		(id, dataset_id, branch_id, branch_name, tx_type, status, summary, metadata, providence, started_by)
+		VALUES ($1,$2,$3,$4,$5,'OPEN',$6,'{}'::jsonb,$7::jsonb,$8)
+		RETURNING id, dataset_id, branch_id, branch_name, tx_type, status, summary, metadata, providence, started_by, started_at, committed_at, aborted_at`,
+		txnID, datasetID, branchID, branchName, txType, summary, defaultRawObject(providence), startedBy)
+	out, err := scanRuntimeTransaction(row)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches
+		SET head_transaction_id = $2, last_activity_at = NOW(), updated_at = NOW()
+		WHERE id = $1 AND dataset_id = $3 AND deleted_at IS NULL`, branchID, txnID, datasetID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	committed = true
+	return out, nil
+}
+
+func (r *Repo) StageTransactionFiles(ctx context.Context, datasetID uuid.UUID, transactionID uuid.UUID, files []models.StageTransactionFile) error {
+	var open bool
+	if err := r.Pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM dataset_transactions WHERE dataset_id = $1 AND id = $2 AND status = 'OPEN'
+	)`, datasetID, transactionID).Scan(&open); err != nil {
+		return err
+	}
+	if !open {
+		return ErrInvalidTransition
+	}
+	for _, file := range files {
+		op := file.Operation
+		if op == "" {
+			op = models.FileOperationAdd
+		}
+		mediaType := firstNonEmpty(file.MediaType, file.ContentType)
+		storageLocation := file.StorageLocation
+		if len(storageLocation) == 0 {
+			storageLocation = []byte(`{}`)
+		}
+		_, err := r.Pool.Exec(ctx, `INSERT INTO dataset_transaction_files
+			(transaction_id, logical_path, physical_path, physical_uri, size_bytes, op,
+			 media_type, sha256, row_count_hint, storage_location)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+			ON CONFLICT (transaction_id, logical_path) DO UPDATE
+			SET physical_path = EXCLUDED.physical_path,
+			    physical_uri = EXCLUDED.physical_uri,
+			    size_bytes = EXCLUDED.size_bytes,
+			    op = EXCLUDED.op,
+			    media_type = EXCLUDED.media_type,
+			    sha256 = EXCLUDED.sha256,
+			    row_count_hint = EXCLUDED.row_count_hint,
+			    storage_location = EXCLUDED.storage_location`,
+			transactionID, file.LogicalPath, file.PhysicalPath, file.PhysicalURI, file.SizeBytes, op,
+			mediaType, file.SHA256, file.RowCountHint, storageLocation)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Repo) MergeTransactionMetadata(ctx context.Context, datasetID uuid.UUID, transactionID uuid.UUID, metadata models.JSONValue) error {
+	_, err := r.Pool.Exec(ctx, `UPDATE dataset_transactions
+		SET metadata = metadata || $3::jsonb
+		WHERE dataset_id = $1 AND id = $2 AND status = 'OPEN'`,
+		datasetID, transactionID, defaultRawObject(metadata))
+	return err
+}
+
+func (r *Repo) GetRuntimeTransaction(ctx context.Context, datasetID uuid.UUID, txnID uuid.UUID) (*models.RuntimeTransaction, error) {
+	row := r.Pool.QueryRow(ctx, runtimeTransactionSelect()+` WHERE dataset_id = $1 AND id = $2`, datasetID, txnID)
+	v, err := scanRuntimeTransaction(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return v, err
+}
+
+func (r *Repo) ListRuntimeTransactions(ctx context.Context, datasetID uuid.UUID, branch *string, before *time.Time, limit int) ([]models.RuntimeTransaction, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := r.Pool.Query(ctx, runtimeTransactionSelect()+` WHERE dataset_id = $1
+		AND ($2::text IS NULL OR branch_name = $2)
+		AND ($3::timestamptz IS NULL OR started_at < $3)
+		ORDER BY started_at DESC LIMIT $4`, datasetID, branch, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RuntimeTransaction{}
+	for rows.Next() {
+		v, err := scanRuntimeTransaction(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+type incrementalTransactionRecord struct {
+	ID          uuid.UUID
+	TxType      models.TransactionType
+	StartedAt   time.Time
+	CommittedAt *time.Time
+	FileCount   int64
+	SizeBytes   int64
+}
+
+func (r *Repo) GetDatasetIncrementalReadiness(ctx context.Context, datasetID uuid.UUID, branch string) (*models.DatasetIncrementalReadiness, error) {
+	dataset, err := r.GetDataset(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if dataset == nil {
+		return nil, ErrNotFound
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		branch = strings.TrimSpace(dataset.ActiveBranch)
+	}
+	if branch == "" {
+		branch = "main"
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT t.id, t.tx_type, t.started_at, t.committed_at,
+			COALESCE(files.file_count, 0), COALESCE(files.size_bytes, 0)
+		FROM dataset_transactions t
+		LEFT JOIN (
+			SELECT transaction_id, COUNT(*) AS file_count, COALESCE(SUM(size_bytes), 0) AS size_bytes
+			FROM dataset_transaction_files
+			GROUP BY transaction_id
+		) files ON files.transaction_id = t.id
+		WHERE t.dataset_id = $1 AND t.branch_name = $2 AND t.status = 'COMMITTED'
+		ORDER BY COALESCE(t.committed_at, t.started_at) ASC, t.started_at ASC, t.id ASC`, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	txns := []incrementalTransactionRecord{}
+	for rows.Next() {
+		var v incrementalTransactionRecord
+		if err := rows.Scan(&v.ID, &v.TxType, &v.StartedAt, &v.CommittedAt, &v.FileCount, &v.SizeBytes); err != nil {
+			return nil, err
+		}
+		txns = append(txns, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return computeIncrementalReadiness(*dataset, branch, txns), nil
+}
+
+func (r *Repo) GetDatasetIcebergMetadata(ctx context.Context, datasetID uuid.UUID) (*models.DatasetIcebergMetadataBridge, error) {
+	dataset, err := r.GetDataset(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if dataset == nil {
+		return nil, ErrNotFound
+	}
+	row := r.Pool.QueryRow(ctx, `SELECT table_rid, namespace, table_name, table_uuid, format_version,
+			current_iceberg_snapshot_id, current_metadata_location, previous_metadata_location,
+			schema_json, branch_schema_behavior, last_operation, last_operation_at,
+			replace_snapshot_count, compaction_count, metadata, feature_gaps, updated_at
+		FROM dataset_iceberg_metadata WHERE dataset_id = $1`, datasetID)
+	out, err := scanDatasetIcebergMetadata(row, *dataset)
+	if errors.Is(err, pgx.ErrNoRows) {
+		derived := deriveIcebergMetadataBridge(*dataset)
+		if derived == nil {
+			return nil, ErrNotFound
+		}
+		return derived, nil
+	}
+	return out, err
+}
+
+func (r *Repo) PutDatasetIcebergMetadata(ctx context.Context, datasetID uuid.UUID, body *models.PutDatasetIcebergMetadataRequest) (*models.DatasetIcebergMetadataBridge, error) {
+	dataset, err := r.GetDataset(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	if dataset == nil {
+		return nil, ErrNotFound
+	}
+	if body == nil {
+		body = &models.PutDatasetIcebergMetadataRequest{}
+	}
+	formatVersion := 2
+	if body.FormatVersion != nil {
+		formatVersion = *body.FormatVersion
+	}
+	if formatVersion != 1 && formatVersion != 2 {
+		return nil, fmt.Errorf("%w: format_version must be 1 or 2", ErrValidation)
+	}
+	branchSchemaBehavior := normalizeIcebergBranchSchemaBehavior(body.BranchSchemaBehavior)
+	if branchSchemaBehavior == "" {
+		return nil, fmt.Errorf("%w: branch_schema_behavior must be shared, per_branch, or inherit_current", ErrValidation)
+	}
+	schema := body.CurrentSchema
+	if len(schema) == 0 {
+		schema = body.Schema
+	}
+	if len(schema) == 0 {
+		schema = []byte(`{}`)
+	}
+	if !json.Valid(schema) {
+		return nil, fmt.Errorf("%w: current_schema must be valid JSON", ErrValidation)
+	}
+	metadata := body.Metadata
+	if len(metadata) == 0 {
+		metadata = []byte(`{}`)
+	}
+	if !json.Valid(metadata) {
+		return nil, fmt.Errorf("%w: metadata must be valid JSON", ErrValidation)
+	}
+	featureGaps := body.FeatureGaps
+	if featureGaps == nil {
+		featureGaps = defaultIcebergFeatureGaps()
+	}
+	gapsRaw, err := json.Marshal(featureGaps)
+	if err != nil {
+		return nil, err
+	}
+	replaceSnapshotCount := 0
+	if body.ReplaceSnapshotCount != nil {
+		replaceSnapshotCount = *body.ReplaceSnapshotCount
+	}
+	compactionCount := 0
+	if body.CompactionCount != nil {
+		compactionCount = *body.CompactionCount
+	}
+	if replaceSnapshotCount < 0 || compactionCount < 0 {
+		return nil, fmt.Errorf("%w: operation counts cannot be negative", ErrValidation)
+	}
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_iceberg_metadata (
+			dataset_id, table_rid, namespace, table_name, table_uuid, format_version,
+			current_iceberg_snapshot_id, current_metadata_location, previous_metadata_location,
+			schema_json, branch_schema_behavior, last_operation, last_operation_at,
+			replace_snapshot_count, compaction_count, metadata, feature_gaps, updated_at
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11,$12,$13,$14,$15,$16::jsonb,$17::jsonb,NOW())
+		ON CONFLICT (dataset_id) DO UPDATE SET
+			table_rid = EXCLUDED.table_rid,
+			namespace = EXCLUDED.namespace,
+			table_name = EXCLUDED.table_name,
+			table_uuid = EXCLUDED.table_uuid,
+			format_version = EXCLUDED.format_version,
+			current_iceberg_snapshot_id = EXCLUDED.current_iceberg_snapshot_id,
+			current_metadata_location = EXCLUDED.current_metadata_location,
+			previous_metadata_location = EXCLUDED.previous_metadata_location,
+			schema_json = EXCLUDED.schema_json,
+			branch_schema_behavior = EXCLUDED.branch_schema_behavior,
+			last_operation = EXCLUDED.last_operation,
+			last_operation_at = EXCLUDED.last_operation_at,
+			replace_snapshot_count = EXCLUDED.replace_snapshot_count,
+			compaction_count = EXCLUDED.compaction_count,
+			metadata = EXCLUDED.metadata,
+			feature_gaps = EXCLUDED.feature_gaps,
+			updated_at = NOW()
+		RETURNING table_rid, namespace, table_name, table_uuid, format_version,
+			current_iceberg_snapshot_id, current_metadata_location, previous_metadata_location,
+			schema_json, branch_schema_behavior, last_operation, last_operation_at,
+			replace_snapshot_count, compaction_count, metadata, feature_gaps, updated_at`,
+		datasetID,
+		strings.TrimSpace(body.TableRID),
+		strings.TrimSpace(body.Namespace),
+		strings.TrimSpace(body.TableName),
+		strings.TrimSpace(body.TableUUID),
+		formatVersion,
+		strings.TrimSpace(body.CurrentIcebergSnapshotID),
+		strings.TrimSpace(body.CurrentMetadataLocation),
+		strings.TrimSpace(body.PreviousMetadataLocation),
+		[]byte(schema),
+		branchSchemaBehavior,
+		strings.TrimSpace(body.LastOperation),
+		body.LastOperationAt,
+		replaceSnapshotCount,
+		compactionCount,
+		[]byte(metadata),
+		gapsRaw,
+	)
+	return scanDatasetIcebergMetadata(row, *dataset)
+}
+
+func computeIncrementalReadiness(dataset models.Dataset, branch string, txns []incrementalTransactionRecord) *models.DatasetIncrementalReadiness {
+	counts := map[string]int{
+		string(models.TransactionTypeSnapshot): 0,
+		string(models.TransactionTypeAppend):   0,
+		string(models.TransactionTypeUpdate):   0,
+		string(models.TransactionTypeDelete):   0,
+	}
+	out := &models.DatasetIncrementalReadiness{
+		DatasetID:         dataset.ID,
+		DatasetRID:        dataset.RID,
+		Branch:            branch,
+		Mode:              models.IncrementalModeEmpty,
+		Classification:    models.IncrementalModeEmpty,
+		IncrementalReady:  false,
+		AppendOnly:        false,
+		TotalCommitted:    len(txns),
+		TransactionCounts: counts,
+		ViewBoundaries:    []models.IncrementalViewBoundary{},
+		ComputedAt:        time.Now().UTC(),
+	}
+	if out.DatasetRID == "" {
+		out.DatasetRID = "ri.foundry.main.dataset." + dataset.ID.String()
+	}
+	if len(txns) == 0 {
+		out.Warnings = append(out.Warnings, models.IncrementalReadinessWarning{
+			Code:     "no_committed_transactions",
+			Severity: "info",
+			Message:  "No committed transactions exist on this branch yet, so incremental readiness cannot be established.",
+		})
+		return out
+	}
+	boundaries := make([]models.IncrementalTransactionBoundary, len(txns))
+	for i, txn := range txns {
+		boundary := incrementalBoundary(i, txn)
+		boundaries[i] = boundary
+		counts[string(txn.TxType)]++
+		if txn.TxType == models.TransactionTypeSnapshot {
+			if out.FirstSnapshot == nil {
+				snap := boundary
+				out.FirstSnapshot = &snap
+			}
+			snap := boundary
+			out.LatestSnapshot = &snap
+		}
+		if txn.TxType == models.TransactionTypeUpdate || txn.TxType == models.TransactionTypeDelete {
+			txnID := txn.ID
+			rid := boundary.TransactionRID
+			code := "update_breaks_append_only"
+			message := "UPDATE transactions replace files and break append-only incremental assumptions."
+			if txn.TxType == models.TransactionTypeDelete {
+				code = "delete_breaks_append_only"
+				message = "DELETE transactions remove files from the current view and break append-only incremental assumptions."
+			}
+			out.Warnings = append(out.Warnings, models.IncrementalReadinessWarning{
+				Code:           code,
+				Severity:       "warning",
+				Message:        message,
+				TransactionID:  &txnID,
+				TransactionRID: &rid,
+			})
+		}
+	}
+	out.CurrentViewStart = &boundaries[0]
+	out.CurrentViewEnd = &boundaries[len(boundaries)-1]
+	if out.LatestSnapshot != nil {
+		start := *out.LatestSnapshot
+		out.CurrentViewStart = &start
+	}
+	out.ViewBoundaries = incrementalViewBoundaries(txns, boundaries)
+	if counts[string(models.TransactionTypeSnapshot)] > 1 {
+		out.Warnings = append(out.Warnings, models.IncrementalReadinessWarning{
+			Code:     "snapshot_resets_incremental_view",
+			Severity: "info",
+			Message:  "Multiple SNAPSHOT transactions were found; each snapshot starts a new current view boundary.",
+		})
+	}
+	out.Mode = classifyIncrementalMode(counts)
+	out.Classification = out.Mode
+	out.AppendOnly = out.Mode == models.IncrementalModeAppendOnly
+	out.IncrementalReady = out.AppendOnly
+	return out
+}
+
+func incrementalBoundary(index int, txn incrementalTransactionRecord) models.IncrementalTransactionBoundary {
+	return models.IncrementalTransactionBoundary{
+		Index:          index,
+		TransactionID:  txn.ID,
+		TransactionRID: "ri.foundry.main.transaction." + txn.ID.String(),
+		TxType:         txn.TxType,
+		StartedAt:      txn.StartedAt,
+		CommittedAt:    txn.CommittedAt,
+		FileCount:      txn.FileCount,
+		SizeBytes:      txn.SizeBytes,
+	}
+}
+
+func incrementalViewBoundaries(txns []incrementalTransactionRecord, boundaries []models.IncrementalTransactionBoundary) []models.IncrementalViewBoundary {
+	if len(txns) == 0 {
+		return []models.IncrementalViewBoundary{}
+	}
+	start := 0
+	reason := "earliest_transaction"
+	out := []models.IncrementalViewBoundary{}
+	for i, txn := range txns {
+		if txn.TxType == models.TransactionTypeSnapshot {
+			if i > start {
+				out = append(out, summarizeIncrementalWindow(txns[start:i], boundaries[start], boundaries[i-1], reason))
+			}
+			start = i
+			reason = "snapshot"
+		}
+	}
+	out = append(out, summarizeIncrementalWindow(txns[start:], boundaries[start], boundaries[len(boundaries)-1], reason))
+	return out
+}
+
+func summarizeIncrementalWindow(txns []incrementalTransactionRecord, start models.IncrementalTransactionBoundary, end models.IncrementalTransactionBoundary, reason string) models.IncrementalViewBoundary {
+	counts := map[string]int{
+		string(models.TransactionTypeSnapshot): 0,
+		string(models.TransactionTypeAppend):   0,
+		string(models.TransactionTypeUpdate):   0,
+		string(models.TransactionTypeDelete):   0,
+	}
+	out := models.IncrementalViewBoundary{Start: start, End: end, StartReason: reason, TransactionCount: len(txns), Counts: counts, AppendOnly: true}
+	for _, txn := range txns {
+		counts[string(txn.TxType)]++
+		switch txn.TxType {
+		case models.TransactionTypeUpdate:
+			out.HasUpdate = true
+			out.AppendOnly = false
+		case models.TransactionTypeDelete:
+			out.HasDelete = true
+			out.AppendOnly = false
+		case models.TransactionTypeSnapshot:
+			out.HasSnapshot = true
+			if reason != "snapshot" {
+				out.AppendOnly = false
+			}
+		}
+	}
+	return out
+}
+
+func classifyIncrementalMode(counts map[string]int) string {
+	snapshots := counts[string(models.TransactionTypeSnapshot)]
+	appends := counts[string(models.TransactionTypeAppend)]
+	updates := counts[string(models.TransactionTypeUpdate)]
+	deletes := counts[string(models.TransactionTypeDelete)]
+	switch {
+	case updates > 0 && deletes > 0:
+		return models.IncrementalModeMixed
+	case updates > 0:
+		return models.IncrementalModeUpdateBearing
+	case deletes > 0:
+		return models.IncrementalModeDeleteBearing
+	case snapshots > 1:
+		return models.IncrementalModeSnapshotBased
+	case snapshots == 1 && appends == 0:
+		return models.IncrementalModeSnapshotBased
+	case appends > 0:
+		return models.IncrementalModeAppendOnly
+	case snapshots > 0:
+		return models.IncrementalModeSnapshotBased
+	default:
+		return models.IncrementalModeEmpty
+	}
+}
+
+type txnRowForCommit struct {
+	ID         uuid.UUID
+	DatasetID  uuid.UUID
+	BranchID   uuid.UUID
+	BranchName string
+	TxType     models.TransactionType
+	Status     models.TransactionStatus
+	Summary    string
+}
+
+type stagedFileRow struct {
+	LogicalPath  string
+	PhysicalPath string
+	SizeBytes    int64
+	Op           models.FileOperation
+}
+
+type viewFileRow struct {
+	PhysicalPath string
+	SizeBytes    int64
+}
+
+func (r *Repo) CommitTransaction(ctx context.Context, datasetID uuid.UUID, txnID uuid.UUID) error {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	row, err := loadTxnForUpdate(ctx, tx, txnID)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.DatasetID != datasetID {
+		return ErrNotFound
+	}
+	if row.Status != models.TransactionStatusOpen {
+		return ErrInvalidTransition
+	}
+
+	staged, err := loadStagedFiles(ctx, tx, row.ID)
+	if err != nil {
+		return err
+	}
+	before, err := computeCommittedView(ctx, tx, row.BranchID, nil)
+	if err != nil {
+		return err
+	}
+	if err := validateCommit(row.TxType, staged, before); err != nil {
+		return err
+	}
+	after, err := applyTransaction(before, row.TxType, staged)
+	if err != nil {
+		return err
+	}
+	var sizeBytes int64
+	for _, f := range after {
+		sizeBytes += f.SizeBytes
+	}
+	fileCount := len(after)
+
+	metadataPatch, err := json.Marshal(map[string]any{"file_count": fileCount, "size_bytes": sizeBytes})
+	if err != nil {
+		return err
+	}
+	cmd, err := tx.Exec(ctx, `UPDATE dataset_transactions
+		SET status = 'COMMITTED', committed_at = NOW(), metadata = metadata || $2::jsonb
+		WHERE id = $1 AND dataset_id = $3 AND status = 'OPEN'`, row.ID, metadataPatch, datasetID)
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrInvalidTransition
+	}
+
+	if row.TxType == models.TransactionTypeSnapshot {
+		if _, err := tx.Exec(ctx, `UPDATE dataset_transactions
+			SET metadata = metadata || '{"historical": true}'::jsonb
+			WHERE branch_id = $1 AND id <> $2 AND status = 'COMMITTED'`, row.BranchID, row.ID); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches
+		SET head_transaction_id = $2, last_activity_at = NOW(), updated_at = NOW()
+		WHERE id = $1 AND dataset_id = $3`, row.BranchID, row.ID, datasetID); err != nil {
+		return err
+	}
+
+	nextVersion, err := nextVersionForUpdate(ctx, tx, datasetID)
+	if err != nil {
+		return err
+	}
+	var storagePath string
+	if err := tx.QueryRow(ctx, `SELECT storage_path FROM datasets WHERE id = $1`, datasetID).Scan(&storagePath); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO dataset_versions
+		(id, dataset_id, version, message, size_bytes, row_count, storage_path, transaction_id)
+		VALUES ($1, $2, $3, $4, $5, 0, $6, $7)
+		ON CONFLICT (dataset_id, version) DO NOTHING`, uuid.New(), datasetID, nextVersion, row.Summary, sizeBytes, fmt.Sprintf("%s/v%d", storagePath, nextVersion), row.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches
+		SET version = $3, updated_at = NOW()
+		WHERE dataset_id = $1 AND name = $2`, datasetID, row.BranchName, nextVersion); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE datasets
+		SET current_version = CASE WHEN active_branch = $2 THEN $3 ELSE current_version END,
+		    size_bytes = CASE WHEN active_branch = $2 THEN $4 ELSE size_bytes END,
+		    metadata = CASE WHEN $5 = 'UPDATE' THEN metadata || '{"incremental_friendly": false}'::jsonb ELSE metadata END,
+		    updated_at = NOW()
+		WHERE id = $1`, datasetID, row.BranchName, nextVersion, sizeBytes, row.TxType); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func (r *Repo) AbortTransaction(ctx context.Context, datasetID uuid.UUID, txnID uuid.UUID) error {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+	row, err := loadTxnForUpdate(ctx, tx, txnID)
+	if err != nil {
+		return err
+	}
+	if row == nil || row.DatasetID != datasetID {
+		return ErrNotFound
+	}
+	if row.Status != models.TransactionStatusOpen {
+		return ErrInvalidTransition
+	}
+	cmd, err := tx.Exec(ctx, `UPDATE dataset_transactions
+		SET status = 'ABORTED', aborted_at = COALESCE(aborted_at, NOW())
+		WHERE id = $1 AND dataset_id = $2 AND status = 'OPEN'`, txnID, datasetID)
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrInvalidTransition
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches
+		SET head_transaction_id = (
+			SELECT t.id FROM dataset_transactions t
+			WHERE t.branch_id = dataset_branches.id
+			  AND t.status IN ('OPEN', 'COMMITTED')
+			ORDER BY COALESCE(t.committed_at, t.started_at) DESC, t.started_at DESC
+			LIMIT 1
+		),
+		updated_at = NOW()
+		WHERE id = $1 AND dataset_id = $2`, row.BranchID, datasetID); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func loadTxnForUpdate(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, txnID uuid.UUID) (*txnRowForCommit, error) {
+	row := q.QueryRow(ctx, `SELECT id, dataset_id, branch_id, branch_name, tx_type, status, summary
+		FROM dataset_transactions WHERE id = $1 FOR UPDATE`, txnID)
+	var out txnRowForCommit
+	if err := row.Scan(&out.ID, &out.DatasetID, &out.BranchID, &out.BranchName, &out.TxType, &out.Status, &out.Summary); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &out, nil
+}
+
+func loadStagedFiles(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, txnID uuid.UUID) ([]stagedFileRow, error) {
+	rows, err := q.Query(ctx, `SELECT logical_path, physical_path, size_bytes, op
+		FROM dataset_transaction_files WHERE transaction_id = $1 ORDER BY logical_path ASC`, txnID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []stagedFileRow{}
+	for rows.Next() {
+		var f stagedFileRow
+		if err := rows.Scan(&f.LogicalPath, &f.PhysicalPath, &f.SizeBytes, &f.Op); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func computeCommittedView(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, branchID uuid.UUID, at *time.Time) (map[string]viewFileRow, error) {
+	rows, err := q.Query(ctx, `SELECT id, tx_type
+		FROM dataset_transactions
+		WHERE branch_id = $1 AND status = 'COMMITTED'
+		  AND ($2::timestamptz IS NULL OR COALESCE(committed_at, started_at) <= $2)
+		ORDER BY COALESCE(committed_at, started_at) ASC, started_at ASC`, branchID, at)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	view := map[string]viewFileRow{}
+	for rows.Next() {
+		var id uuid.UUID
+		var txType models.TransactionType
+		if err := rows.Scan(&id, &txType); err != nil {
+			return nil, err
+		}
+		files, err := loadStagedFiles(ctx, q, id)
+		if err != nil {
+			return nil, err
+		}
+		view, err = applyTransaction(view, txType, files)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return view, rows.Err()
+}
+
+func validateCommit(txType models.TransactionType, staged []stagedFileRow, current map[string]viewFileRow) error {
+	paths := []string{}
+	switch txType {
+	case models.TransactionTypeSnapshot:
+		for _, f := range staged {
+			if f.Op == models.FileOperationRemove {
+				paths = append(paths, f.LogicalPath)
+			}
+		}
+		if len(paths) > 0 {
+			return fmt.Errorf("%w: SNAPSHOT cannot stage REMOVE ops; count=%d paths=%s", ErrValidation, len(paths), strings.Join(paths, ","))
+		}
+	case models.TransactionTypeAppend:
+		for _, f := range staged {
+			_, exists := current[f.LogicalPath]
+			if f.Op != models.FileOperationAdd || exists {
+				paths = append(paths, f.LogicalPath)
+			}
+		}
+		if len(paths) > 0 {
+			return fmt.Errorf("%w: APPEND cannot modify files already present in the current view; count=%d paths=%s", ErrConflict, len(paths), strings.Join(paths, ","))
+		}
+	case models.TransactionTypeUpdate:
+		for _, f := range staged {
+			if f.Op == models.FileOperationRemove {
+				paths = append(paths, f.LogicalPath)
+			}
+		}
+		if len(paths) > 0 {
+			return fmt.Errorf("%w: UPDATE cannot stage REMOVE ops; use DELETE transactions; count=%d paths=%s", ErrValidation, len(paths), strings.Join(paths, ","))
+		}
+		return nil
+	case models.TransactionTypeDelete:
+		for _, f := range staged {
+			if f.Op != models.FileOperationRemove {
+				paths = append(paths, f.LogicalPath)
+			}
+		}
+		if len(paths) > 0 {
+			return fmt.Errorf("%w: DELETE may only carry REMOVE ops; count=%d paths=%s", ErrValidation, len(paths), strings.Join(paths, ","))
+		}
+	default:
+		return fmt.Errorf("%w: unknown transaction kind: %s", ErrValidation, txType)
+	}
+	return nil
+}
+
+func applyTransaction(view map[string]viewFileRow, txType models.TransactionType, files []stagedFileRow) (map[string]viewFileRow, error) {
+	out := make(map[string]viewFileRow, len(view)+len(files))
+	for k, v := range view {
+		out[k] = v
+	}
+	switch txType {
+	case models.TransactionTypeSnapshot:
+		out = map[string]viewFileRow{}
+		for _, f := range files {
+			if f.Op != models.FileOperationRemove {
+				out[f.LogicalPath] = viewFileRow{PhysicalPath: f.PhysicalPath, SizeBytes: f.SizeBytes}
+			}
+		}
+	case models.TransactionTypeAppend:
+		for _, f := range files {
+			if f.Op == models.FileOperationAdd {
+				if _, exists := out[f.LogicalPath]; !exists {
+					out[f.LogicalPath] = viewFileRow{PhysicalPath: f.PhysicalPath, SizeBytes: f.SizeBytes}
+				}
+			}
+		}
+	case models.TransactionTypeUpdate:
+		for _, f := range files {
+			if f.Op != models.FileOperationRemove {
+				out[f.LogicalPath] = viewFileRow{PhysicalPath: f.PhysicalPath, SizeBytes: f.SizeBytes}
+			}
+		}
+	case models.TransactionTypeDelete:
+		for _, f := range files {
+			delete(out, f.LogicalPath)
+		}
+	default:
+		return nil, fmt.Errorf("%w: unknown transaction kind: %s", ErrValidation, txType)
+	}
+	return out, nil
+}
+
+func nextVersionForUpdate(ctx context.Context, q interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, datasetID uuid.UUID) (int32, error) {
+	var current int32
+	if err := q.QueryRow(ctx, `SELECT current_version FROM datasets WHERE id = $1 FOR UPDATE`, datasetID).Scan(&current); err != nil {
+		return 0, err
+	}
+	var maxVersion *int32
+	if err := q.QueryRow(ctx, `SELECT MAX(version) FROM dataset_versions WHERE dataset_id = $1`, datasetID).Scan(&maxVersion); err != nil {
+		return 0, err
+	}
+	if maxVersion != nil {
+		return *maxVersion + 1, nil
+	}
+	if current > 0 {
+		return current, nil
+	}
+	return 1, nil
+}
+
+// Views / schemas / files.
+func (r *Repo) ListViews(ctx context.Context, datasetID uuid.UUID) ([]models.DatasetView, error) {
+	rows, err := r.Pool.Query(ctx, datasetViewSelect()+` WHERE dataset_id = $1 ORDER BY created_at DESC`, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetView{}
+	for rows.Next() {
+		v, err := scanDatasetView(rows)
+		if err != nil {
+			return nil, err
+		}
+		if err := r.hydrateLogicalViewMetadata(ctx, datasetID, v); err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) CreateView(ctx context.Context, datasetID uuid.UUID, body *models.CreateDatasetViewRequest) (*models.DatasetView, error) {
+	kind := normalizedDatasetViewKind(body)
+	materialized := true
+	if kind == models.DatasetViewKindLogical {
+		materialized = false
+	}
+	if body.Materialized != nil {
+		materialized = *body.Materialized
+	}
+	autoRebuild := false
+	if body.RefreshOnSourceUpdate != nil {
+		autoRebuild = *body.RefreshOnSourceUpdate
+	}
+	if body.AutoRebuild != nil {
+		autoRebuild = *body.AutoRebuild
+	}
+	refreshOnSourceUpdate := autoRebuild
+	if body.RefreshOnSourceUpdate != nil {
+		refreshOnSourceUpdate = *body.RefreshOnSourceUpdate
+	}
+	if kind == models.DatasetViewKindLogical {
+		materialized = false
+		refreshOnSourceUpdate = true
+		autoRebuild = true
+	}
+	primaryKey, err := normalizePrimaryKey(append(append([]string{}, body.PrimaryKey...), body.PrimaryKeys...))
+	if err != nil {
+		return nil, err
+	}
+	primaryKeyRaw, err := json.Marshal(primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_views
+		(id, dataset_id, name, description, sql_text, source_branch, source_version, materialized, refresh_on_source_update, view_kind, primary_key, auto_rebuild, transform_input_only, format, storage_path, metadata)
+		VALUES ($1,$2,$3,COALESCE($4,''),$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14,$15,$16::jsonb)
+		ON CONFLICT (dataset_id, name) DO UPDATE SET description = EXCLUDED.description,
+		sql_text = EXCLUDED.sql_text, source_branch = EXCLUDED.source_branch, source_version = EXCLUDED.source_version,
+		materialized = EXCLUDED.materialized, refresh_on_source_update = EXCLUDED.refresh_on_source_update,
+		view_kind = EXCLUDED.view_kind, primary_key = EXCLUDED.primary_key, auto_rebuild = EXCLUDED.auto_rebuild,
+		transform_input_only = EXCLUDED.transform_input_only, format = EXCLUDED.format, storage_path = EXCLUDED.storage_path,
+		metadata = EXCLUDED.metadata, updated_at = NOW()
+		RETURNING id, dataset_id, name, description, sql_text, source_branch, source_version, materialized,
+		refresh_on_source_update, view_kind, primary_key, auto_rebuild, transform_input_only, format, current_version, storage_path, row_count, schema_fields,
+		last_refreshed_at, created_at, updated_at`, uuid.New(), datasetID, body.Name, body.Description, body.SQL,
+		body.SourceBranch, body.SourceVersion, materialized, refreshOnSourceUpdate, kind, primaryKeyRaw, autoRebuild, kind == models.DatasetViewKindLogical, viewFormatForKind(kind), storagePathForViewKind(kind), viewMetadataForKind(kind))
+	v, err := scanDatasetView(row)
+	if IsConflict(err) {
+		return nil, ErrConflict
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(body.BackingDatasets) > 0 {
+		backing, err := r.ReplaceViewBackingDatasets(ctx, datasetID, v.ID, body.BackingDatasets)
+		if err != nil {
+			return nil, err
+		}
+		v.BackingDatasets = backing
+	}
+	if len(primaryKey) > 0 {
+		v.PrimaryKey = primaryKey
+	}
+	return v, r.hydrateLogicalViewMetadata(ctx, datasetID, v)
+}
+
+func (r *Repo) GetCurrentView(ctx context.Context, datasetID uuid.UUID, branch string) (*models.ViewOut, error) {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		branch = "master"
+	}
+	v, err := r.computeViewAt(ctx, datasetID, branch, viewCutoff{})
+	if errors.Is(err, ErrNotFound) && branch == "master" {
+		v, err = r.computeViewAt(ctx, datasetID, "main", viewCutoff{})
+	}
+	if err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func (r *Repo) latestDatasetViewID(ctx context.Context, datasetID uuid.UUID) (uuid.UUID, error) {
+	var id uuid.UUID
+	if err := r.Pool.QueryRow(ctx, `SELECT id FROM dataset_views WHERE dataset_id = $1 ORDER BY created_at DESC LIMIT 1`, datasetID).Scan(&id); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return uuid.Nil, nil
+		}
+		return uuid.Nil, err
+	}
+	return id, nil
+}
+
+func (r *Repo) ListViewFiles(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID) ([]models.RuntimeViewFile, error) {
+	backing, err := r.ListViewBackingDatasets(ctx, datasetID, viewID)
+	if err != nil {
+		return nil, err
+	}
+	if len(backing) > 0 {
+		return []models.RuntimeViewFile{}, nil
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT vf.logical_path, vf.physical_path, vf.size_bytes, vf.introduced_by
+		FROM dataset_view_files vf
+		JOIN dataset_views v ON v.id = vf.view_id
+		WHERE vf.view_id = $1 AND v.dataset_id = $2
+		ORDER BY vf.logical_path`, viewID, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RuntimeViewFile{}
+	for rows.Next() {
+		var v models.RuntimeViewFile
+		if err := rows.Scan(&v.LogicalPath, &v.PhysicalPath, &v.SizeBytes, &v.IntroducedBy); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ListViewBackingDatasets(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID) ([]models.ViewBackingDataset, error) {
+	exists, err := r.DatasetViewBelongsToDataset(ctx, datasetID, viewID)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT b.dataset_id, COALESCE(NULLIF(b.dataset_rid, ''), d.rid, 'ri.foundry.main.dataset.' || b.dataset_id::text),
+			b.branch, b.alias, b.position, b.schema_version_id, b.created_at, b.updated_at
+		FROM dataset_view_backing_datasets b
+		JOIN datasets d ON d.id = b.dataset_id
+		WHERE b.view_id = $1
+		ORDER BY b.position ASC, b.created_at ASC`, viewID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.ViewBackingDataset{}
+	for rows.Next() {
+		var v models.ViewBackingDataset
+		var createdAt, updatedAt time.Time
+		if err := rows.Scan(&v.DatasetID, &v.DatasetRID, &v.Branch, &v.Alias, &v.Position, &v.SchemaVersionID, &createdAt, &updatedAt); err != nil {
+			return nil, err
+		}
+		v.CreatedAt = &createdAt
+		v.UpdatedAt = &updatedAt
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ReplaceViewBackingDatasets(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	resolved, err := r.resolveViewBackingInputs(ctx, backing)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := r.lockDatasetView(ctx, tx, datasetID, viewID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM dataset_view_backing_datasets WHERE view_id = $1`, viewID); err != nil {
+		return nil, err
+	}
+	for i, item := range resolved {
+		if _, err := tx.Exec(ctx, `INSERT INTO dataset_view_backing_datasets
+				(view_id, dataset_id, dataset_rid, branch, alias, position, schema_version_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (view_id, dataset_id, branch) DO UPDATE
+				SET dataset_rid = EXCLUDED.dataset_rid,
+				    alias = EXCLUDED.alias,
+				    position = EXCLUDED.position,
+				    schema_version_id = EXCLUDED.schema_version_id,
+				    updated_at = NOW()`, viewID, item.DatasetID, item.DatasetRID, item.Branch, item.Alias, int32(i), item.SchemaVersionID); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_views
+		SET view_kind = 'logical', materialized = FALSE, refresh_on_source_update = TRUE,
+		    auto_rebuild = TRUE, transform_input_only = TRUE, storage_path = NULL,
+		    metadata = COALESCE(metadata, '{}'::jsonb) || '{"kind":"logical_view","stores_files":false,"auto_rebuild":true}'::jsonb,
+		    updated_at = NOW()
+		WHERE id = $1 AND dataset_id = $2`, viewID, datasetID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.ListViewBackingDatasets(ctx, datasetID, viewID)
+}
+
+func (r *Repo) AddViewBackingDatasets(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	resolved, err := r.resolveViewBackingInputs(ctx, backing)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := r.lockDatasetView(ctx, tx, datasetID, viewID); err != nil {
+		return nil, err
+	}
+	var start int32
+	if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(position) + 1, 0) FROM dataset_view_backing_datasets WHERE view_id = $1`, viewID).Scan(&start); err != nil {
+		return nil, err
+	}
+	for i, item := range resolved {
+		if _, err := tx.Exec(ctx, `INSERT INTO dataset_view_backing_datasets
+				(view_id, dataset_id, dataset_rid, branch, alias, position, schema_version_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7)
+			ON CONFLICT (view_id, dataset_id, branch) DO UPDATE
+				SET dataset_rid = EXCLUDED.dataset_rid,
+				    alias = EXCLUDED.alias,
+				    position = EXCLUDED.position,
+				    schema_version_id = EXCLUDED.schema_version_id,
+				    updated_at = NOW()`, viewID, item.DatasetID, item.DatasetRID, item.Branch, item.Alias, start+int32(i), item.SchemaVersionID); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_views
+		SET view_kind = 'logical', materialized = FALSE, refresh_on_source_update = TRUE,
+		    auto_rebuild = TRUE, transform_input_only = TRUE, storage_path = NULL, updated_at = NOW()
+		WHERE id = $1 AND dataset_id = $2`, viewID, datasetID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.ListViewBackingDatasets(ctx, datasetID, viewID)
+}
+
+func (r *Repo) RemoveViewBackingDatasets(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	resolved, err := r.resolveViewBackingInputs(ctx, backing)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if err := r.lockDatasetView(ctx, tx, datasetID, viewID); err != nil {
+		return nil, err
+	}
+	for _, item := range resolved {
+		if strings.TrimSpace(item.Branch) == "" {
+			if _, err := tx.Exec(ctx, `DELETE FROM dataset_view_backing_datasets WHERE view_id = $1 AND dataset_id = $2`, viewID, item.DatasetID); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM dataset_view_backing_datasets WHERE view_id = $1 AND dataset_id = $2 AND branch = $3`, viewID, item.DatasetID, item.Branch); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_view_backing_datasets b
+		SET position = ranked.position
+		FROM (
+			SELECT dataset_id, branch, ROW_NUMBER() OVER (ORDER BY position ASC, created_at ASC) - 1 AS position
+			FROM dataset_view_backing_datasets
+			WHERE view_id = $1
+		) ranked
+		WHERE b.view_id = $1 AND b.dataset_id = ranked.dataset_id AND b.branch = ranked.branch`, viewID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE dataset_views SET updated_at = NOW() WHERE id = $1 AND dataset_id = $2`, viewID, datasetID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return r.ListViewBackingDatasets(ctx, datasetID, viewID)
+}
+
+func (r *Repo) PutViewPrimaryKey(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, primaryKey []string) ([]string, error) {
+	normalized, err := normalizePrimaryKey(primaryKey)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, err
+	}
+	tag, err := r.Pool.Exec(ctx, `UPDATE dataset_views
+		SET primary_key = $3::jsonb,
+		    view_kind = CASE WHEN view_kind = 'logical' OR $3::jsonb <> '[]'::jsonb THEN 'logical' ELSE view_kind END,
+		    transform_input_only = CASE WHEN view_kind = 'logical' OR $3::jsonb <> '[]'::jsonb THEN TRUE ELSE transform_input_only END,
+		    updated_at = NOW()
+		WHERE dataset_id = $1 AND id = $2`, datasetID, viewID, raw)
+	if err != nil {
+		return nil, err
+	}
+	if tag.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	return normalized, nil
+}
+
+func (r *Repo) GetViewPrimaryKey(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID) ([]string, error) {
+	var raw []byte
+	if err := r.Pool.QueryRow(ctx, `SELECT COALESCE(primary_key, '[]'::jsonb) FROM dataset_views WHERE dataset_id = $1 AND id = $2`, datasetID, viewID).Scan(&raw); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	out := []string{}
+	_ = json.Unmarshal(raw, &out)
+	return out, nil
+}
+
+func (r *Repo) GetDatasetView(ctx context.Context, datasetID uuid.UUID, viewOrName string) (*models.DatasetView, error) {
+	var row pgx.Row
+	if id, err := uuid.Parse(viewOrName); err == nil {
+		row = r.Pool.QueryRow(ctx, datasetViewSelect()+` WHERE dataset_id = $1 AND id = $2`, datasetID, id)
+	} else {
+		row = r.Pool.QueryRow(ctx, datasetViewSelect()+` WHERE dataset_id = $1 AND name = $2`, datasetID, viewOrName)
+	}
+	v, err := scanDatasetView(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return v, r.hydrateLogicalViewMetadata(ctx, datasetID, v)
+}
+
+func (r *Repo) RefreshDatasetView(ctx context.Context, datasetID uuid.UUID, viewOrName string) (*models.DatasetView, error) {
+	view, err := r.GetDatasetView(ctx, datasetID, viewOrName)
+	if err != nil {
+		return nil, err
+	}
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT id FROM datasets WHERE id = $1 FOR UPDATE`, datasetID); err != nil {
+		return nil, err
+	}
+
+	row := tx.QueryRow(ctx, `UPDATE dataset_views SET last_refreshed_at = NOW(), updated_at = NOW()
+		WHERE dataset_id = $1 AND id = $2
+		RETURNING id, dataset_id, name, description, sql_text, source_branch, source_version, materialized,
+		refresh_on_source_update, view_kind, primary_key, auto_rebuild, transform_input_only, format, current_version, storage_path, row_count, schema_fields,
+		last_refreshed_at, created_at, updated_at`, datasetID, view.ID)
+	updated, err := scanDatasetView(row)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	_ = r.hydrateLogicalViewMetadata(ctx, datasetID, updated)
+	return updated, nil
+}
+
+func (r *Repo) GetViewAt(ctx context.Context, datasetID uuid.UUID, branch string, at *time.Time, transactionID *uuid.UUID, version *int32) (*models.ViewOut, error) {
+	if version != nil {
+		txnID, err := r.transactionIDForDatasetVersion(ctx, datasetID, *version)
+		if err != nil {
+			return nil, err
+		}
+		transactionID = &txnID
+	}
+	return r.computeViewAt(ctx, datasetID, branch, viewCutoff{At: at, TransactionID: transactionID})
+}
+
+func (r *Repo) CompareViews(ctx context.Context, datasetID uuid.UUID, baseBranch string, targetBranch string, baseTransaction *uuid.UUID, targetTransaction *uuid.UUID) (*models.CompareOut, error) {
+	if strings.TrimSpace(baseBranch) == "" {
+		baseBranch = "master"
+	}
+	if strings.TrimSpace(targetBranch) == "" {
+		targetBranch = baseBranch
+	}
+	baseCutoff := viewCutoff{}
+	if baseTransaction != nil {
+		baseCutoff.TransactionID = baseTransaction
+	}
+	targetCutoff := viewCutoff{}
+	if targetTransaction != nil {
+		targetCutoff.TransactionID = targetTransaction
+	}
+	base, err := r.computeViewAt(ctx, datasetID, baseBranch, baseCutoff)
+	if err != nil {
+		return nil, err
+	}
+	target, err := r.computeViewAt(ctx, datasetID, targetBranch, targetCutoff)
+	if err != nil {
+		return nil, err
+	}
+	return &models.CompareOut{Base: *base, Target: *target, Files: diffViews(base.Files, target.Files)}, nil
+}
+
+func (r *Repo) committedTransactionTime(ctx context.Context, datasetID uuid.UUID, branch string, txnID uuid.UUID) (time.Time, error) {
+	var status string
+	var startedAt time.Time
+	var committedAt *time.Time
+	err := r.Pool.QueryRow(ctx, `SELECT status, started_at, committed_at
+		FROM dataset_transactions WHERE dataset_id = $1 AND branch_name = $2 AND id = $3`, datasetID, branch, txnID).Scan(&status, &startedAt, &committedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return time.Time{}, ErrNotFound
+	}
+	if err != nil {
+		return time.Time{}, err
+	}
+	if status != string(models.TransactionStatusCommitted) {
+		return time.Time{}, fmt.Errorf("%w: view-at-time transaction must be COMMITTED", ErrValidation)
+	}
+	if committedAt != nil {
+		return *committedAt, nil
+	}
+	return startedAt, nil
+}
+
+func (r *Repo) transactionIDForDatasetVersion(ctx context.Context, datasetID uuid.UUID, version int32) (uuid.UUID, error) {
+	var txnID *uuid.UUID
+	err := r.Pool.QueryRow(ctx, `SELECT transaction_id FROM dataset_versions WHERE dataset_id = $1 AND version = $2`, datasetID, version).Scan(&txnID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrNotFound
+	}
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if txnID == nil || *txnID == uuid.Nil {
+		return uuid.Nil, fmt.Errorf("%w: dataset version is not backed by a transaction", ErrValidation)
+	}
+	return *txnID, nil
+}
+
+type viewTransactionRecord struct {
+	ID          uuid.UUID
+	TxType      string
+	StartedAt   time.Time
+	CommittedAt *time.Time
+}
+
+type viewCutoff struct {
+	At            *time.Time
+	TransactionID *uuid.UUID
+}
+
+func (r *Repo) computeViewAt(ctx context.Context, datasetID uuid.UUID, branch string, cutoff viewCutoff) (*models.ViewOut, error) {
+	requested, err := r.GetRuntimeBranch(ctx, datasetID, branch)
+	if err != nil {
+		return nil, err
+	}
+	target, fallbackChain, txns, err := r.resolveBranchView(ctx, datasetID, requested, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	if cutoff.TransactionID != nil && !viewTransactionsContain(txns, *cutoff.TransactionID) {
+		return nil, ErrNotFound
+	}
+
+	entries := make([]domain.TransactionEntry, 0, len(txns))
+	for _, txn := range txns {
+		rows, err := r.listTransactionFiles(ctx, txn.ID)
+		if err != nil {
+			return nil, err
+		}
+		ops := make([]domain.FileOp, 0, len(rows))
+		for _, row := range rows {
+			ops = append(ops, domain.FileOp{
+				LogicalPath:  row.LogicalPath,
+				PhysicalPath: row.PhysicalPath,
+				SizeBytes:    row.SizeBytes,
+				Kind:         fileOpKindFromOperation(row.Op),
+			})
+		}
+		entries = append(entries, domain.TransactionEntry{
+			TxnID:       txn.ID,
+			Kind:        models.TransactionType(txn.TxType),
+			CommittedAt: effectiveCommittedAt(txn),
+			Files:       ops,
+		})
+	}
+
+	view := domain.ComputeView(entries, nil)
+	files := make([]models.RuntimeViewFile, 0, len(view))
+	var sizeBytes int64
+	for i := range view {
+		introduced := view[i].IntroducedBy
+		files = append(files, models.RuntimeViewFile{
+			LogicalPath:  view[i].LogicalPath,
+			PhysicalPath: view[i].PhysicalPath,
+			SizeBytes:    view[i].SizeBytes,
+			IntroducedBy: &introduced,
+		})
+		sizeBytes += view[i].SizeBytes
+	}
+
+	headTxnID := uuid.Nil
+	viewID := uuid.Nil
+	if len(txns) > 0 {
+		headTxnID = txns[len(txns)-1].ID
+		if id, cacheErr := r.cacheViewManifest(ctx, datasetID, target.ID, headTxnID, branch, target.Name, fallbackChain, files, sizeBytes); cacheErr == nil {
+			viewID = id
+		}
+	}
+	return &models.ViewOut{ID: viewID, DatasetID: datasetID, BranchID: target.ID, HeadTransactionID: headTxnID, RequestedBranch: branch, ResolvedBranch: target.Name, FallbackChain: fallbackChain, ComputedAt: time.Now().UTC(), FileCount: int32(len(files)), SizeBytes: sizeBytes, Files: files}, nil
+}
+
+func (r *Repo) cacheViewManifest(ctx context.Context, datasetID uuid.UUID, branchID uuid.UUID, headTxnID uuid.UUID, requestedBranch string, resolvedBranch string, fallbackChain []string, files []models.RuntimeViewFile, sizeBytes int64) (uuid.UUID, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback(ctx)
+		}
+	}()
+
+	metadata, err := models.MarshalJSONValue(map[string]any{
+		"kind":             "transaction_history_manifest",
+		"requested_branch": requestedBranch,
+		"resolved_branch":  resolvedBranch,
+		"fallback_chain":   fallbackChain,
+		"reconstructable":  true,
+	})
+	if err != nil {
+		return uuid.Nil, err
+	}
+	viewID := uuid.New()
+	name := viewManifestName(resolvedBranch, headTxnID)
+	description := "Cached dataset view manifest"
+	sqlText := ""
+	format := "manifest"
+	schema := models.JSONValue(`[]`)
+	row := tx.QueryRow(ctx, `INSERT INTO dataset_views
+		(id, dataset_id, name, description, sql_text, source_branch, materialized, refresh_on_source_update,
+		 format, current_version, row_count, schema_fields, last_refreshed_at, branch_id, head_transaction_id,
+		 computed_at, file_count, size_bytes, metadata, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5,$6,true,false,$7,0,0,$8,NOW(),$9,$10,NOW(),$11,$12,$13::jsonb,NOW(),NOW())
+		ON CONFLICT (dataset_id, branch_id, head_transaction_id) DO UPDATE
+		   SET computed_at = EXCLUDED.computed_at,
+		       file_count = EXCLUDED.file_count,
+		       size_bytes = EXCLUDED.size_bytes,
+		       metadata = EXCLUDED.metadata,
+		       last_refreshed_at = EXCLUDED.last_refreshed_at,
+		       updated_at = NOW()
+		RETURNING id`, viewID, datasetID, name, description, sqlText, resolvedBranch, format, schema, branchID, headTxnID, int32(len(files)), sizeBytes, metadata)
+	if err := row.Scan(&viewID); err != nil {
+		return uuid.Nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM dataset_view_files WHERE view_id = $1`, viewID); err != nil {
+		return uuid.Nil, err
+	}
+	for _, file := range files {
+		if _, err := tx.Exec(ctx, `INSERT INTO dataset_view_files
+			(view_id, logical_path, physical_path, size_bytes, introduced_by)
+			VALUES ($1,$2,$3,$4,$5)
+			ON CONFLICT (view_id, logical_path) DO UPDATE
+			   SET physical_path = EXCLUDED.physical_path,
+			       size_bytes = EXCLUDED.size_bytes,
+			       introduced_by = EXCLUDED.introduced_by`,
+			viewID, file.LogicalPath, file.PhysicalPath, file.SizeBytes, file.IntroducedBy); err != nil {
+			return uuid.Nil, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return uuid.Nil, err
+	}
+	committed = true
+	return viewID, nil
+}
+
+func viewManifestName(branch string, headTxnID uuid.UUID) string {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		branch = "branch"
+	}
+	return "__manifest__" + branch + "__" + headTxnID.String()
+}
+
+func effectiveCommittedAt(txn viewTransactionRecord) time.Time {
+	if txn.CommittedAt != nil {
+		return *txn.CommittedAt
+	}
+	return txn.StartedAt
+}
+
+func fileOpKindFromOperation(op models.FileOperation) domain.FileOpKind {
+	switch op {
+	case models.FileOperationReplace:
+		return domain.FileOpReplace
+	case models.FileOperationRemove:
+		return domain.FileOpRemove
+	default:
+		return domain.FileOpAdd
+	}
+}
+
+func (r *Repo) resolveBranchView(ctx context.Context, datasetID uuid.UUID, requested *models.RuntimeBranch, cutoff viewCutoff) (*models.RuntimeBranch, []string, []viewTransactionRecord, error) {
+	current := requested
+	fallbackChain := []string{}
+	seen := map[string]struct{}{}
+	for {
+		if _, ok := seen[current.Name]; ok {
+			return nil, nil, nil, fmt.Errorf("%w: fallback chain contains a cycle", ErrValidation)
+		}
+		seen[current.Name] = struct{}{}
+		txns, ancestry, err := r.branchViewTransactions(ctx, datasetID, current, cutoff, map[uuid.UUID]struct{}{})
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(ancestry) > 0 {
+			fallbackChain = append(fallbackChain, ancestry...)
+		}
+		if len(txns) > 0 && (cutoff.TransactionID == nil || viewTransactionsContain(txns, *cutoff.TransactionID)) {
+			return current, fallbackChain, txns, nil
+		}
+		fallbacks, err := r.ListFallbacks(ctx, current.ID)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if len(fallbacks) == 0 {
+			return current, fallbackChain, txns, nil
+		}
+		next := fallbacks[0].FallbackBranchName
+		fallbackChain = append(fallbackChain, next)
+		current, err = r.GetRuntimeBranch(ctx, datasetID, next)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+}
+
+func (r *Repo) branchViewTransactions(ctx context.Context, datasetID uuid.UUID, branch *models.RuntimeBranch, cutoff viewCutoff, seen map[uuid.UUID]struct{}) ([]viewTransactionRecord, []string, error) {
+	if _, ok := seen[branch.ID]; ok {
+		return nil, nil, fmt.Errorf("%w: branch ancestry contains a cycle", ErrValidation)
+	}
+	seen[branch.ID] = struct{}{}
+	base := []viewTransactionRecord{}
+	ancestry := []string{}
+	if branch.ParentBranchID != nil {
+		parent, err := r.getRuntimeBranchByID(ctx, datasetID, *branch.ParentBranchID)
+		if err != nil {
+			return nil, nil, err
+		}
+		sourceTxn := branch.CreatedFromTransactionID
+		if sourceTxn == nil {
+			sourceTxn = inheritedHeadTransaction(branch, parent)
+		}
+		if sourceTxn != nil && *sourceTxn != uuid.Nil {
+			parentCutoff := viewCutoff{TransactionID: sourceTxn}
+			parentTxns, parentAncestry, err := r.branchViewTransactions(ctx, datasetID, parent, parentCutoff, seen)
+			if err != nil {
+				return nil, nil, err
+			}
+			ancestry = append(ancestry, parent.Name)
+			ancestry = append(ancestry, parentAncestry...)
+			base = append(base, parentTxns...)
+		}
+	}
+	if cutoff.TransactionID != nil && viewTransactionsContain(base, *cutoff.TransactionID) {
+		return base, ancestry, nil
+	}
+	txns, err := r.listCommittedBranchTransactions(ctx, branch.ID, cutoff.At)
+	if err != nil {
+		return nil, nil, err
+	}
+	if cutoff.TransactionID != nil {
+		if trimmed, ok := trimTransactionsToCutoff(txns, *cutoff.TransactionID); ok {
+			txns = trimmed
+		}
+	}
+	out := make([]viewTransactionRecord, 0, len(base)+len(txns))
+	out = append(out, base...)
+	out = append(out, txns...)
+	return out, ancestry, nil
+}
+
+func inheritedHeadTransaction(branch *models.RuntimeBranch, parent *models.RuntimeBranch) *uuid.UUID {
+	if branch.HeadTransactionID == nil || parent.HeadTransactionID == nil {
+		return nil
+	}
+	if *branch.HeadTransactionID != *parent.HeadTransactionID {
+		return nil
+	}
+	return branch.HeadTransactionID
+}
+
+func trimTransactionsToCutoff(txns []viewTransactionRecord, txnID uuid.UUID) ([]viewTransactionRecord, bool) {
+	for i := range txns {
+		if txns[i].ID == txnID {
+			return txns[:i+1], true
+		}
+	}
+	return txns, false
+}
+
+func viewTransactionsContain(txns []viewTransactionRecord, txnID uuid.UUID) bool {
+	for i := range txns {
+		if txns[i].ID == txnID {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Repo) getRuntimeBranchByID(ctx context.Context, datasetID uuid.UUID, branchID uuid.UUID) (*models.RuntimeBranch, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at
+		FROM dataset_branches WHERE dataset_id = $1 AND id = $2 AND deleted_at IS NULL`, datasetID, branchID)
+	v, err := scanRuntimeBranch(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return v, err
+}
+
+func (r *Repo) listCommittedBranchTransactions(ctx context.Context, branchID uuid.UUID, at *time.Time) ([]viewTransactionRecord, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, tx_type, started_at, committed_at
+		FROM dataset_transactions
+		WHERE branch_id = $1 AND status = 'COMMITTED'
+		  AND ($2::timestamptz IS NULL OR COALESCE(committed_at, started_at) <= $2)
+		ORDER BY COALESCE(committed_at, started_at) ASC, started_at ASC, id ASC`, branchID, at)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []viewTransactionRecord{}
+	for rows.Next() {
+		var v viewTransactionRecord
+		if err := rows.Scan(&v.ID, &v.TxType, &v.StartedAt, &v.CommittedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) listTransactionFiles(ctx context.Context, transactionID uuid.UUID) ([]models.RuntimeTransactionFile, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT logical_path, physical_path, size_bytes, op
+		FROM dataset_transaction_files WHERE transaction_id = $1 ORDER BY logical_path`, transactionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RuntimeTransactionFile{}
+	for rows.Next() {
+		var v models.RuntimeTransactionFile
+		if err := rows.Scan(&v.LogicalPath, &v.PhysicalPath, &v.SizeBytes, &v.Op); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func diffViews(base []models.RuntimeViewFile, target []models.RuntimeViewFile) models.FileDiff {
+	baseByPath := map[string]models.RuntimeViewFile{}
+	for _, file := range base {
+		baseByPath[file.LogicalPath] = file
+	}
+	targetByPath := map[string]models.RuntimeViewFile{}
+	for _, file := range target {
+		targetByPath[file.LogicalPath] = file
+	}
+
+	paths := make([]string, 0, len(targetByPath))
+	for path := range targetByPath {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+
+	added := []models.RuntimeViewFile{}
+	modified := []models.FileChange{}
+	for _, path := range paths {
+		targetFile := targetByPath[path]
+		baseFile, ok := baseByPath[path]
+		if !ok {
+			added = append(added, targetFile)
+			continue
+		}
+		if baseFile.PhysicalPath != targetFile.PhysicalPath || baseFile.SizeBytes != targetFile.SizeBytes {
+			modified = append(modified, models.FileChange{LogicalPath: path, Before: baseFile, After: targetFile})
+		}
+	}
+
+	basePaths := make([]string, 0, len(baseByPath))
+	for path := range baseByPath {
+		basePaths = append(basePaths, path)
+	}
+	sort.Strings(basePaths)
+	removed := []models.RuntimeViewFile{}
+	for _, path := range basePaths {
+		if _, ok := targetByPath[path]; !ok {
+			removed = append(removed, baseByPath[path])
+		}
+	}
+	return models.FileDiff{Added: added, Removed: removed, Modified: modified}
+}
+
+func (r *Repo) GetViewSchema(ctx context.Context, viewID uuid.UUID) (*models.SchemaResponse, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT view_id, dataset_id, branch, schema_json, content_hash, created_at, false AS unchanged
+		FROM dataset_view_schemas WHERE view_id = $1`, viewID)
+	v, err := scanSchemaResponse(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return v, err
+}
+
+func (r *Repo) PutViewSchema(ctx context.Context, viewID uuid.UUID, datasetID uuid.UUID, branch *string, schema models.DatasetSchema, contentHash string) (*models.SchemaResponse, error) {
+	schema = models.NormalizeDatasetSchema(schema)
+	schemaJSON, err := models.MarshalJSONValue(schema)
+	if err != nil {
+		return nil, err
+	}
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_view_schemas (view_id, dataset_id, branch, schema_json, content_hash)
+		VALUES ($1,$2,$3,$4::jsonb,$5)
+		ON CONFLICT (view_id) DO UPDATE SET schema_json = EXCLUDED.schema_json,
+		content_hash = EXCLUDED.content_hash, branch = EXCLUDED.branch, updated_at = NOW()
+		RETURNING view_id, dataset_id, branch, schema_json, content_hash, created_at,
+		(xmax = 0) AS unchanged`, viewID, datasetID, branch, schemaJSON, contentHash)
+	return scanSchemaResponse(row)
+}
+
+func (r *Repo) GetDatasetSchema(ctx context.Context, datasetID uuid.UUID, branch string, endTransactionID *uuid.UUID, versionID *string) (*models.FoundryDatasetSchemaResponse, error) {
+	branch = r.datasetDefaultBranch(ctx, datasetID, branch)
+	if versionID != nil && strings.TrimSpace(*versionID) != "" {
+		row, err := r.schemaRowByVersion(ctx, datasetID, strings.TrimSpace(*versionID))
+		if err != nil {
+			return nil, err
+		}
+		return foundrySchemaResponseFromRow(*row, branch), nil
+	}
+	view, err := r.GetViewAt(ctx, datasetID, branch, nil, endTransactionID, nil)
+	if err != nil {
+		return nil, err
+	}
+	row, err := r.schemaRowForView(ctx, datasetID, view.ID, view.BranchID, view.HeadTransactionID, branch)
+	if err != nil {
+		return nil, err
+	}
+	out := foundrySchemaResponseFromRow(*row, view.ResolvedBranch)
+	if view.HeadTransactionID != uuid.Nil {
+		out.EndTransactionRID = models.TransactionRID(view.HeadTransactionID)
+	}
+	return out, nil
+}
+
+func (r *Repo) PutDatasetSchema(ctx context.Context, datasetID uuid.UUID, branch string, endTransactionID *uuid.UUID, dataframeReader string, schema models.DatasetSchema) (*models.FoundryDatasetSchemaResponse, error) {
+	branch = r.datasetDefaultBranch(ctx, datasetID, branch)
+	schema = models.NormalizeDatasetSchema(schema)
+	if errs := models.ValidateDatasetSchema(schema); len(errs) > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrValidation, strings.Join(errs, "; "))
+	}
+	view, err := r.GetViewAt(ctx, datasetID, branch, nil, endTransactionID, nil)
+	if err != nil {
+		return nil, err
+	}
+	if view.HeadTransactionID == uuid.Nil {
+		return nil, fmt.Errorf("%w: dataset view not found", ErrNotFound)
+	}
+	raw, err := models.MarshalJSONValue(schema)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(raw)
+	contentHash := hex.EncodeToString(sum[:])
+	versionID := schemaVersionID(datasetID, view.HeadTransactionID, contentHash)
+	reader := models.NormalizeDataframeReader(dataframeReader)
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_view_schemas
+		(view_id, dataset_id, branch, end_transaction_id, schema_json, file_format, custom_metadata,
+		 content_hash, schema_version_id, dataframe_reader, created_at, updated_at)
+		VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb,$8,$9,$10,NOW(),NOW())
+		ON CONFLICT (view_id) DO UPDATE
+		   SET dataset_id = EXCLUDED.dataset_id,
+		       branch = EXCLUDED.branch,
+		       end_transaction_id = EXCLUDED.end_transaction_id,
+		       schema_json = EXCLUDED.schema_json,
+		       file_format = EXCLUDED.file_format,
+		       custom_metadata = EXCLUDED.custom_metadata,
+		       content_hash = EXCLUDED.content_hash,
+		       schema_version_id = EXCLUDED.schema_version_id,
+		       dataframe_reader = EXCLUDED.dataframe_reader,
+		       updated_at = NOW()
+		RETURNING view_id, dataset_id, branch, end_transaction_id, schema_json, content_hash, schema_version_id, created_at`,
+		view.ID, datasetID, view.ResolvedBranch, view.HeadTransactionID, raw, schema.FileFormat, nullableRaw(schemaCustomMetadata(schema)), contentHash, versionID, reader)
+	schemaRow, err := scanFoundrySchemaRow(row)
+	if err != nil {
+		return nil, err
+	}
+	return foundrySchemaResponseFromRow(*schemaRow, view.ResolvedBranch), nil
+}
+
+func (r *Repo) ListDatasetSchemaHistory(ctx context.Context, datasetID uuid.UUID, branch string, limit int) ([]models.SchemaEvolutionEntry, error) {
+	branch = r.datasetDefaultBranch(ctx, datasetID, branch)
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT s.view_id, COALESCE(NULLIF(s.branch,''), v.source_branch, $2) AS branch,
+		COALESCE(s.end_transaction_id, v.head_transaction_id) AS end_transaction_id,
+		s.schema_json, s.content_hash, COALESCE(s.schema_version_id::text, s.content_hash) AS version_id, s.created_at
+		FROM dataset_view_schemas s
+		JOIN dataset_views v ON v.id = s.view_id
+		WHERE s.dataset_id = $1
+		  AND ($2 = '' OR s.branch = $2 OR v.source_branch = $2)
+		ORDER BY s.created_at ASC, v.computed_at ASC
+		LIMIT $3`, datasetID, branch, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.SchemaEvolutionEntry{}
+	lastHash := ""
+	for rows.Next() {
+		row, err := scanFoundrySchemaRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		entry := models.SchemaEvolutionEntry{
+			ViewID:            row.ViewID,
+			BranchName:        row.Branch,
+			EndTransactionRID: models.TransactionRID(row.EndTransactionID),
+			VersionID:         row.VersionID,
+			Schema:            models.FoundrySchemaFromDatasetSchema(row.Schema),
+			ContentHash:       row.ContentHash,
+			Changed:           lastHash == "" || lastHash != row.ContentHash,
+			CreatedAt:         row.CreatedAt,
+		}
+		lastHash = row.ContentHash
+		out = append(out, entry)
+	}
+	return out, rows.Err()
+}
+
+type foundrySchemaRow struct {
+	ViewID           uuid.UUID
+	Branch           string
+	EndTransactionID uuid.UUID
+	Schema           models.DatasetSchema
+	ContentHash      string
+	VersionID        string
+	CreatedAt        time.Time
+}
+
+func (r *Repo) schemaRowByVersion(ctx context.Context, datasetID uuid.UUID, versionID string) (*foundrySchemaRow, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT s.view_id, COALESCE(NULLIF(s.branch,''), v.source_branch, '') AS branch,
+		COALESCE(s.end_transaction_id, v.head_transaction_id) AS end_transaction_id,
+		s.schema_json, s.content_hash, COALESCE(s.schema_version_id::text, s.content_hash) AS version_id, s.created_at
+		FROM dataset_view_schemas s
+		JOIN dataset_views v ON v.id = s.view_id
+		WHERE s.dataset_id = $1 AND COALESCE(s.schema_version_id::text, s.content_hash) = $2
+		ORDER BY s.created_at DESC
+		LIMIT 1`, datasetID, versionID)
+	out, err := scanFoundrySchemaRow(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return out, err
+}
+
+func (r *Repo) schemaRowForView(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID, branchID uuid.UUID, headTransactionID uuid.UUID, branch string) (*foundrySchemaRow, error) {
+	if viewID != uuid.Nil {
+		row := r.Pool.QueryRow(ctx, `SELECT s.view_id, COALESCE(NULLIF(s.branch,''), v.source_branch, $3) AS branch,
+			COALESCE(s.end_transaction_id, v.head_transaction_id) AS end_transaction_id,
+			s.schema_json, s.content_hash, COALESCE(s.schema_version_id::text, s.content_hash) AS version_id, s.created_at
+			FROM dataset_view_schemas s
+			JOIN dataset_views v ON v.id = s.view_id
+			WHERE s.view_id = $1 AND s.dataset_id = $2`, viewID, datasetID, branch)
+		out, err := scanFoundrySchemaRow(row)
+		if err == nil {
+			return out, nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return nil, err
+		}
+	}
+	if headTransactionID == uuid.Nil {
+		return nil, ErrNotFound
+	}
+	row := r.Pool.QueryRow(ctx, `WITH target AS (
+			SELECT COALESCE(committed_at, started_at) AS at
+			FROM dataset_transactions
+			WHERE id = $4 AND dataset_id = $1 AND status = 'COMMITTED'
+		)
+		SELECT s.view_id, COALESCE(NULLIF(s.branch,''), v.source_branch, $3) AS branch,
+			COALESCE(s.end_transaction_id, v.head_transaction_id) AS end_transaction_id,
+			s.schema_json, s.content_hash, COALESCE(s.schema_version_id::text, s.content_hash) AS version_id, s.created_at
+		FROM dataset_view_schemas s
+		JOIN dataset_views v ON v.id = s.view_id
+		JOIN dataset_transactions t ON t.id = COALESCE(s.end_transaction_id, v.head_transaction_id)
+		WHERE s.dataset_id = $1
+		  AND (v.branch_id = $2 OR s.branch = $3 OR v.source_branch = $3 OR $2 = '00000000-0000-0000-0000-000000000000'::uuid)
+		  AND COALESCE(t.committed_at, t.started_at) <= (SELECT at FROM target)
+		ORDER BY COALESCE(t.committed_at, t.started_at) DESC, s.created_at DESC
+		LIMIT 1`, datasetID, branchID, branch, headTransactionID)
+	out, err := scanFoundrySchemaRow(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return out, err
+}
+
+func scanFoundrySchemaRow(r rowLikeT) (*foundrySchemaRow, error) {
+	out := &foundrySchemaRow{}
+	var raw []byte
+	if err := r.Scan(&out.ViewID, &out.Branch, &out.EndTransactionID, &raw, &out.ContentHash, &out.VersionID, &out.CreatedAt); err != nil {
+		return nil, err
+	}
+	if err := models.UnmarshalJSONValue(raw, &out.Schema); err != nil {
+		return nil, err
+	}
+	out.Schema = models.NormalizeDatasetSchema(out.Schema)
+	return out, nil
+}
+
+func foundrySchemaResponseFromRow(row foundrySchemaRow, fallbackBranch string) *models.FoundryDatasetSchemaResponse {
+	branch := strings.TrimSpace(row.Branch)
+	if branch == "" {
+		branch = fallbackBranch
+	}
+	return &models.FoundryDatasetSchemaResponse{
+		BranchName:        branch,
+		EndTransactionRID: models.TransactionRID(row.EndTransactionID),
+		Schema:            models.FoundrySchemaFromDatasetSchema(row.Schema),
+		VersionID:         row.VersionID,
+		CustomMetadata:    row.Schema.CustomMetadata,
+	}
+}
+
+func schemaVersionID(datasetID uuid.UUID, endTransactionID uuid.UUID, contentHash string) string {
+	return uuid.NewSHA1(uuid.NameSpaceURL, []byte(datasetID.String()+"\x00"+endTransactionID.String()+"\x00"+contentHash)).String()
+}
+
+func schemaCustomMetadata(schema models.DatasetSchema) models.JSONValue {
+	if schema.CustomMetadata == nil {
+		return nil
+	}
+	raw, err := models.MarshalJSONValue(schema.CustomMetadata)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
+func (r *Repo) GetCurrentSchema(ctx context.Context, datasetID uuid.UUID, branch string) (*models.SchemaResponse, error) {
+	view, err := r.GetCurrentView(ctx, datasetID, branch)
+	if err == nil && view != nil && view.ID != uuid.Nil {
+		row, schemaErr := r.schemaRowForView(ctx, datasetID, view.ID, view.BranchID, view.HeadTransactionID, branch)
+		if schemaErr == nil {
+			branchName := row.Branch
+			return &models.SchemaResponse{ViewID: row.ViewID, DatasetID: datasetID, Branch: &branchName, Schema: row.Schema, ContentHash: row.ContentHash, CreatedAt: row.CreatedAt}, nil
+		}
+		if !errors.Is(schemaErr, ErrNotFound) {
+			return nil, schemaErr
+		}
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	legacy, err := r.GetLegacyDatasetSchema(ctx, datasetID)
+	if err != nil || legacy == nil {
+		return nil, err
+	}
+	var fields []models.Field
+	_ = models.UnmarshalJSONValue(legacy.Fields, &fields)
+	return &models.SchemaResponse{ViewID: uuid.Nil, DatasetID: datasetID, Branch: &branch, Schema: models.NormalizeDatasetSchema(models.DatasetSchema{Fields: fields, FileFormat: models.FileFormatParquet}), ContentHash: "legacy", CreatedAt: legacy.CreatedAt}, nil
+}
+
+func (r *Repo) PreviewData(ctx context.Context, datasetID uuid.UUID, viewID *uuid.UUID, q models.PreviewQuery) (*models.PreviewDataResponse, error) {
+	limit := 100
+	if q.Limit != nil {
+		limit = *q.Limit
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	offset := 0
+	if q.Offset != nil && *q.Offset > 0 {
+		offset = *q.Offset
+	}
+	format := "json"
+	if q.Format != nil && *q.Format != "" {
+		format = *q.Format
+	}
+	columns := []string{}
+	if viewID != nil {
+		if schema, err := r.GetViewSchema(ctx, *viewID); err == nil && schema != nil {
+			for _, f := range schema.Schema.Fields {
+				columns = append(columns, f.Name)
+			}
+		}
+	}
+	branch := r.previewBranchName(ctx, datasetID, q)
+	view, viewErr := r.GetViewAt(ctx, datasetID, branch, nil, nil, nil)
+	if errors.Is(viewErr, ErrNotFound) && branch == "master" {
+		view, viewErr = r.GetViewAt(ctx, datasetID, "main", nil, nil, nil)
+	}
+	currentPaths := map[string]struct{}{}
+	if viewErr == nil && view != nil {
+		for _, file := range view.Files {
+			currentPaths[strings.TrimLeft(file.LogicalPath, "/")] = struct{}{}
+		}
+	}
+	if preview, ok, err := r.previewRowsFromFileIndexMetadata(ctx, datasetID, columns, limit, offset, format, currentPaths, viewID == nil && viewErr == nil); err != nil {
+		return nil, err
+	} else if ok {
+		return preview, nil
+	}
+	if len(columns) == 0 {
+		columns = []string{"logical_path"}
+		outRows := [][]models.JSONValue{}
+		if viewErr == nil && view != nil {
+			start := offset
+			if start > len(view.Files) {
+				start = len(view.Files)
+			}
+			end := start + limit
+			if end > len(view.Files) {
+				end = len(view.Files)
+			}
+			for _, file := range view.Files[start:end] {
+				b, _ := models.MarshalJSONValue(file.LogicalPath)
+				outRows = append(outRows, []models.JSONValue{b})
+			}
+			return &models.PreviewDataResponse{Columns: columns, Rows: outRows, Format: format, Limit: limit, Offset: offset}, nil
+		}
+		rows, err := r.Pool.Query(ctx, `SELECT logical_path FROM dataset_files WHERE dataset_id = $1 AND deleted_at IS NULL ORDER BY logical_path LIMIT $2 OFFSET $3`, datasetID, limit, offset)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var path string
+			if err := rows.Scan(&path); err != nil {
+				return nil, err
+			}
+			b, _ := models.MarshalJSONValue(path)
+			outRows = append(outRows, []models.JSONValue{b})
+		}
+		return &models.PreviewDataResponse{Columns: columns, Rows: outRows, Format: format, Limit: limit, Offset: offset}, rows.Err()
+	}
+	return &models.PreviewDataResponse{Columns: columns, Rows: [][]models.JSONValue{}, Format: format, Limit: limit, Offset: offset}, nil
+}
+
+func (r *Repo) previewBranchName(ctx context.Context, datasetID uuid.UUID, q models.PreviewQuery) string {
+	if q.Branch != nil && strings.TrimSpace(*q.Branch) != "" {
+		return strings.TrimSpace(*q.Branch)
+	}
+	return r.datasetDefaultBranch(ctx, datasetID, "")
+}
+
+func (r *Repo) datasetDefaultBranch(ctx context.Context, datasetID uuid.UUID, branch string) string {
+	branch = strings.TrimSpace(branch)
+	if branch != "" {
+		return branch
+	}
+	var activeBranch string
+	if err := r.Pool.QueryRow(ctx, `SELECT active_branch FROM datasets WHERE id = $1 AND deleted_at IS NULL`, datasetID).Scan(&activeBranch); err == nil && strings.TrimSpace(activeBranch) != "" {
+		return strings.TrimSpace(activeBranch)
+	}
+	return "main"
+}
+
+func (r *Repo) previewRowsFromFileIndexMetadata(ctx context.Context, datasetID uuid.UUID, schemaColumns []string, limit, offset int, format string, currentPaths map[string]struct{}, enforceCurrentPaths bool) (*models.PreviewDataResponse, bool, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT path, metadata FROM dataset_file_index
+		WHERE dataset_id = $1 AND metadata ? 'preview_rows'
+		ORDER BY updated_at DESC, created_at DESC LIMIT 25`, datasetID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var path string
+		var raw models.JSONValue
+		if err := rows.Scan(&path, &raw); err != nil {
+			return nil, false, err
+		}
+		if enforceCurrentPaths {
+			if _, ok := currentPaths[strings.TrimLeft(path, "/")]; !ok {
+				continue
+			}
+		}
+		var meta struct {
+			PreviewColumns []string             `json:"preview_columns"`
+			PreviewRows    [][]models.JSONValue `json:"preview_rows"`
+		}
+		if err := json.Unmarshal(raw, &meta); err != nil || len(meta.PreviewRows) == 0 {
+			continue
+		}
+		columns := append([]string(nil), schemaColumns...)
+		if len(columns) == 0 {
+			columns = append([]string(nil), meta.PreviewColumns...)
+		}
+		start := offset
+		if start > len(meta.PreviewRows) {
+			start = len(meta.PreviewRows)
+		}
+		end := start + limit
+		if end > len(meta.PreviewRows) {
+			end = len(meta.PreviewRows)
+		}
+		out := make([][]models.JSONValue, end-start)
+		for i := range out {
+			out[i] = append([]models.JSONValue(nil), meta.PreviewRows[start+i]...)
+		}
+		return &models.PreviewDataResponse{Columns: columns, Rows: out, Format: format, Limit: limit, Offset: offset}, true, nil
+	}
+	return nil, false, rows.Err()
+}
+
+func (r *Repo) ValidateSchema(ctx context.Context, datasetID uuid.UUID, schema models.DatasetSchema) (*models.ValidateResponse, error) {
+	errs := models.ValidateDatasetSchema(schema)
+	return &models.ValidateResponse{Conforms: len(errs) == 0, Files: []models.FileValidationReport{}, SchemaErrors: errs}, nil
+}
+
+func (r *Repo) StorageDetails(ctx context.Context, datasetID uuid.UUID, fsID string, driver string, baseDir string, ttlSeconds uint64) (*models.StorageDetailsOut, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN size_bytes ELSE 0 END),0)::bigint AS total_active_bytes,
+		COUNT(*) FILTER (WHERE deleted_at IS NULL)::bigint AS total_active_files,
+		COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN size_bytes ELSE 0 END),0)::bigint AS total_deleted_bytes,
+		COUNT(*) FILTER (WHERE deleted_at IS NOT NULL)::bigint AS total_deleted_files
+		FROM dataset_files WHERE dataset_id = $1`, datasetID)
+	out := &models.StorageDetailsOut{FSID: fsID, Driver: driver, BaseDirectory: baseDir, PresignTTLSeconds: ttlSeconds}
+	return out, row.Scan(&out.TotalActiveBytes, &out.TotalActiveFiles, &out.TotalDeletedBytes, &out.TotalDeletedFiles)
+}
+
+// Quality / lint / health / retention worker.
+func (r *Repo) GetDatasetQuality(ctx context.Context, datasetID uuid.UUID) (*models.DatasetQualityResponse, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT profile, score, profiled_at FROM dataset_profiles WHERE dataset_id = $1`, datasetID)
+	var profileRaw []byte
+	var err error
+	out := &models.DatasetQualityResponse{History: []models.DatasetQualityHistoryEntry{}, Alerts: []models.DatasetQualityAlert{}, Rules: []models.DatasetQualityRule{}}
+	if err := row.Scan(&profileRaw, &out.Score, &out.ProfiledAt); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return nil, err
+	}
+	if len(profileRaw) > 0 {
+		var profile models.DatasetQualityProfile
+		if err := models.UnmarshalJSONValue(profileRaw, &profile); err != nil {
+			return nil, err
+		}
+		out.Profile = &profile
+	}
+	if out.History, err = r.ListQualityHistory(ctx, datasetID, 20); err != nil {
+		return nil, err
+	}
+	active := "active"
+	if out.Alerts, err = r.ListQualityAlerts(ctx, datasetID, &active, 100); err != nil {
+		return nil, err
+	}
+	if out.Rules, err = r.ListQualityRules(ctx, datasetID); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (r *Repo) ListQualityRules(ctx context.Context, datasetID uuid.UUID) ([]models.DatasetQualityRule, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, dataset_id, name, rule_type, severity, config, enabled, created_at, updated_at
+		FROM dataset_quality_rules WHERE dataset_id = $1 ORDER BY name`, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetQualityRule{}
+	for rows.Next() {
+		v, err := scanQualityRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) UpsertQualityRule(ctx context.Context, datasetID uuid.UUID, body *models.CreateQualityRuleRequest) (*models.DatasetQualityRule, error) {
+	severity := "medium"
+	if body.Severity != nil && *body.Severity != "" {
+		severity = *body.Severity
+	}
+	enabled := true
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_quality_rules (id, dataset_id, name, rule_type, severity, config, enabled)
+		VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)
+		RETURNING id, dataset_id, name, rule_type, severity, config, enabled, created_at, updated_at`,
+		uuid.New(), datasetID, body.Name, body.RuleType, severity, defaultRawObject(body.Config), enabled)
+	return scanQualityRule(row)
+}
+
+func (r *Repo) UpdateQualityRule(ctx context.Context, datasetID uuid.UUID, ruleID uuid.UUID, body *models.UpdateQualityRuleRequest) error {
+	cmd, err := r.Pool.Exec(ctx, `UPDATE dataset_quality_rules
+		SET name = COALESCE($3, name), severity = COALESCE($4, severity), enabled = COALESCE($5, enabled),
+		config = COALESCE($6::jsonb, config), updated_at = NOW()
+		WHERE dataset_id = $1 AND id = $2`, datasetID, ruleID, body.Name, body.Severity, body.Enabled, nullableRaw(body.Config))
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repo) DeleteQualityRule(ctx context.Context, datasetID uuid.UUID, ruleID uuid.UUID) error {
+	cmd, err := r.Pool.Exec(ctx, `DELETE FROM dataset_quality_rules WHERE dataset_id = $1 AND id = $2`, datasetID, ruleID)
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repo) GetDatasetHealth(ctx context.Context, datasetRID string) (*models.DatasetHealth, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT dataset_rid, dataset_id, row_count, col_count, null_pct_by_column,
+		freshness_seconds, last_commit_at, txn_failure_rate_24h, last_build_status, schema_drift_flag,
+		extras, last_computed_at FROM dataset_health WHERE dataset_rid = $1`, datasetRID)
+	v, err := scanDatasetHealth(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return v, err
+}
+
+func (r *Repo) ListRetentionCandidates(ctx context.Context, now time.Time, limit int) ([]models.RetentionRow, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT id, parent_branch_id, retention_policy, retention_ttl_days, last_activity_at,
+		EXISTS(SELECT 1 FROM dataset_transactions t WHERE t.branch_id = dataset_branches.id AND t.status = 'OPEN') AS has_open_transaction,
+		(parent_branch_id IS NULL) AS is_root, archived_at
+		FROM dataset_branches WHERE deleted_at IS NULL AND archived_at IS NULL
+		ORDER BY last_activity_at ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.RetentionRow{}
+	for rows.Next() {
+		var v models.RetentionRow
+		if err := rows.Scan(&v.ID, &v.ParentBranchID, &v.Policy, &v.TTLDays, &v.LastActivityAt, &v.HasOpenTransaction, &v.IsRoot, &v.ArchivedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ArchiveBranchForRetention(ctx context.Context, branchID uuid.UUID, graceUntil time.Time) error {
+	cmd, err := r.Pool.Exec(ctx, `UPDATE dataset_branches SET archived_at = NOW(), archive_grace_until = $2, updated_at = NOW()
+		WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`, branchID, graceUntil)
+	if err != nil {
+		return err
+	}
+	if cmd.RowsAffected() == 0 {
+		return ErrPreconditionFailed
+	}
+	return nil
+}
+
+func (r *Repo) ResolveDatasetID(ctx context.Context, raw string) (uuid.UUID, error) {
+	if id, err := uuid.Parse(raw); err == nil {
+		var exists bool
+		if err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM datasets WHERE id = $1 AND deleted_at IS NULL)`, id).Scan(&exists); err != nil {
+			return uuid.Nil, err
+		}
+		if !exists {
+			return uuid.Nil, ErrNotFound
+		}
+		return id, nil
+	}
+	return r.ResolveDatasetIDByRID(ctx, raw)
+}
+
+func (r *Repo) ResolveDatasetIDIncludingDeleted(ctx context.Context, raw string) (uuid.UUID, error) {
+	if id, err := uuid.Parse(raw); err == nil {
+		var exists bool
+		if err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM datasets WHERE id = $1)`, id).Scan(&exists); err != nil {
+			return uuid.Nil, err
+		}
+		if !exists {
+			return uuid.Nil, ErrNotFound
+		}
+		return id, nil
+	}
+	var id uuid.UUID
+	err := r.Pool.QueryRow(ctx, `SELECT id FROM datasets WHERE rid = $1`, raw).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrNotFound
+	}
+	return id, err
+}
+
+func (r *Repo) DatasetExists(ctx context.Context, datasetID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM datasets WHERE id = $1 AND deleted_at IS NULL)`, datasetID).Scan(&exists)
+	return exists, err
+}
+
+func (r *Repo) DatasetViewBelongsToDataset(ctx context.Context, datasetID uuid.UUID, viewID uuid.UUID) (bool, error) {
+	var exists bool
+	err := r.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM dataset_views WHERE id = $1 AND dataset_id = $2)`, viewID, datasetID).Scan(&exists)
+	return exists, err
+}
+
+func (r *Repo) GetLegacyDatasetSchema(ctx context.Context, datasetID uuid.UUID) (*models.LegacyDatasetSchema, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT id, dataset_id, fields, created_at FROM dataset_schemas WHERE dataset_id = $1`, datasetID)
+	v := &models.LegacyDatasetSchema{}
+	var fields []byte
+	if err := row.Scan(&v.ID, &v.DatasetID, &fields, &v.CreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	v.Fields = fields
+	return v, nil
+}
+
+func (r *Repo) GetLatestDatasetView(ctx context.Context, datasetID uuid.UUID, currentViewID *uuid.UUID) (*models.DatasetView, error) {
+	query := datasetViewSelect()
+	var row pgx.Row
+	if currentViewID != nil {
+		row = r.Pool.QueryRow(ctx, query+` WHERE id = $1 AND dataset_id = $2`, *currentViewID, datasetID)
+	} else {
+		row = r.Pool.QueryRow(ctx, query+` WHERE dataset_id = $1 ORDER BY updated_at DESC LIMIT 1`, datasetID)
+	}
+	v, err := scanDatasetView(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return v, err
+}
+
+func (r *Repo) DatasetHealthSummary(ctx context.Context, datasetID uuid.UUID, healthStatus string) (models.DatasetHealthSummary, error) {
+	out := models.DatasetHealthSummary{Status: healthStatus}
+	var generatedAt *time.Time
+	if err := r.Pool.QueryRow(ctx, `SELECT score, profiled_at FROM dataset_profiles WHERE dataset_id = $1`, datasetID).Scan(&out.QualityScore, &generatedAt); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return out, err
+	}
+	if generatedAt != nil {
+		v := generatedAt.Format(time.RFC3339)
+		out.ProfileGeneratedAt = &v
+	}
+	_ = r.Pool.QueryRow(ctx, `SELECT COUNT(*) FROM dataset_quality_alerts WHERE dataset_id = $1 AND status <> 'resolved'`, datasetID).Scan(&out.ActiveAlertCount)
+	return out, nil
+}
+
+func (r *Repo) GetDatasetRichModel(ctx context.Context, datasetID uuid.UUID) (*models.DatasetRichModel, error) {
+	catalog, err := r.GetCatalogDataset(ctx, datasetID)
+	if err != nil || catalog == nil {
+		return nil, err
+	}
+	dataset := models.Dataset{
+		ID: catalog.ID, RID: catalog.RID, Name: catalog.Name, DisplayName: catalog.DisplayName,
+		Description: catalog.Description, Format: catalog.Format, StoragePath: catalog.StoragePath,
+		SizeBytes: catalog.SizeBytes, RowCount: catalog.RowCount, OwnerID: catalog.OwnerID,
+		Tags: catalog.Tags, CurrentVersion: catalog.CurrentVersion, ActiveBranch: catalog.ActiveBranch,
+		Metadata: catalog.Metadata, HealthStatus: catalog.HealthStatus, CurrentViewID: catalog.CurrentViewID,
+		ParentFolderRID: catalog.ParentFolderRID, FolderPath: catalog.FolderPath,
+		ProjectID: catalog.ProjectID, ProjectRID: catalog.ProjectRID, Path: catalog.Path,
+		ResourceVisibility: catalog.ResourceVisibility, DeletedAt: catalog.DeletedAt,
+		Links: catalog.Links, CreatedAt: catalog.CreatedAt, UpdatedAt: catalog.UpdatedAt,
+	}
+	hydrateDataset(&dataset)
+	schema, err := r.GetLegacyDatasetSchema(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	files, err := r.ListDatasetFileIndex(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	branches, err := r.ListBranches(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	versions, err := r.ListVersions(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	view, err := r.GetLatestDatasetView(ctx, datasetID, catalog.CurrentViewID)
+	if err != nil {
+		return nil, err
+	}
+	health, err := r.DatasetHealthSummary(ctx, datasetID, catalog.HealthStatus)
+	if err != nil {
+		return nil, err
+	}
+	markings, err := r.ListDatasetMarkings(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	permissions, err := r.ListDatasetPermissions(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	links, err := r.ListDatasetLineageLinks(ctx, datasetID)
+	if err != nil {
+		return nil, err
+	}
+	return &models.DatasetRichModel{Dataset: dataset, Schema: schema, Files: files, Branches: branches, Versions: versions, CurrentView: view, Health: health, Markings: markings, Permissions: permissions, LineageLinks: links}, nil
+}
+
+// Scan helpers.
+func scanCatalogDataset(r rowLikeT) (*models.CatalogDataset, error) {
+	v := &models.CatalogDataset{}
+	var metadata []byte
+	if err := r.Scan(&v.ID, &v.Name, &v.Description, &v.Format, &v.StoragePath, &v.SizeBytes, &v.RowCount,
+		&v.OwnerID, &v.Tags, &v.CurrentVersion, &v.ActiveBranch, &metadata, &v.HealthStatus, &v.CurrentViewID,
+		&v.RID, &v.ParentFolderRID, &v.FolderPath, &v.ProjectID, &v.ProjectRID, &v.Path, &v.ResourceVisibility,
+		&v.DeletedAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	v.Metadata = metadata
+	if v.RID == "" {
+		v.RID = "ri.foundry.main.dataset." + v.ID.String()
+	}
+	if v.DisplayName == "" {
+		v.DisplayName = v.Name
+	}
+	if v.ParentFolderRID == "" {
+		v.ParentFolderRID = defaultParentFolderRID
+	}
+	if v.FolderPath == "" {
+		v.FolderPath = defaultFolderPath
+	}
+	if v.ProjectID == "" {
+		v.ProjectID = defaultProjectID
+	}
+	if v.ProjectRID == "" {
+		v.ProjectRID = defaultProjectRID
+	}
+	if v.ResourceVisibility == "" {
+		v.ResourceVisibility = defaultVisibility
+	}
+	if v.Path == "" {
+		v.Path = BuildDatasetResourcePath(v.FolderPath, v.Name)
+	}
+	if v.Links == nil {
+		v.Links = datasetLinks(v.ID)
+	}
+	return v, nil
+}
+
+func scanDatasetIcebergMetadata(r rowLikeT, dataset models.Dataset) (*models.DatasetIcebergMetadataBridge, error) {
+	out := &models.DatasetIcebergMetadataBridge{
+		DatasetID:  dataset.ID,
+		DatasetRID: dataset.RID,
+	}
+	var currentMetadataLocation string
+	var previousMetadataLocation string
+	var schemaRaw []byte
+	var metadataRaw []byte
+	var featureGapsRaw []byte
+	if err := r.Scan(
+		&out.TableRID,
+		&out.Namespace,
+		&out.TableName,
+		&out.TableUUID,
+		&out.FormatVersion,
+		&out.CurrentIcebergSnapshotID,
+		&currentMetadataLocation,
+		&previousMetadataLocation,
+		&schemaRaw,
+		&out.BranchSchemaBehavior,
+		&out.Operations.LastOperation,
+		&out.Operations.LastOperationAt,
+		&out.Operations.ReplaceSnapshotCount,
+		&out.Operations.CompactionCount,
+		&metadataRaw,
+		&featureGapsRaw,
+		&out.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	hydrateIcebergMetadataBridge(out, dataset, schemaRaw, metadataRaw, featureGapsRaw, currentMetadataLocation, previousMetadataLocation)
+	return out, nil
+}
+
+func hydrateIcebergMetadataBridge(out *models.DatasetIcebergMetadataBridge, dataset models.Dataset, schemaRaw []byte, metadataRaw []byte, featureGapsRaw []byte, currentMetadataLocation string, previousMetadataLocation string) {
+	if out.DatasetRID == "" {
+		out.DatasetRID = dataset.RID
+	}
+	if out.DatasetRID == "" {
+		out.DatasetRID = "ri.foundry.main.dataset." + dataset.ID.String()
+	}
+	if out.TableRID == "" {
+		out.TableRID = metadataString(dataset.Metadata, "iceberg.table_rid", "iceberg.tableRid", "table_rid", "tableRid")
+	}
+	if out.Namespace == "" {
+		out.Namespace = metadataString(dataset.Metadata, "iceberg.namespace", "namespace")
+	}
+	if out.TableName == "" {
+		out.TableName = metadataString(dataset.Metadata, "iceberg.table_name", "iceberg.tableName", "table_name", "tableName")
+	}
+	if out.TableUUID == "" {
+		out.TableUUID = metadataString(dataset.Metadata, "iceberg.table_uuid", "iceberg.tableUuid", "table_uuid", "tableUuid")
+	}
+	if out.FormatVersion == 0 {
+		out.FormatVersion = 2
+	}
+	if out.CurrentIcebergSnapshotID == "" {
+		out.CurrentIcebergSnapshotID = metadataString(dataset.Metadata, "iceberg.current_snapshot_id", "iceberg.currentSnapshotId", "current_iceberg_snapshot_id", "currentIcebergSnapshotId")
+	}
+	if currentMetadataLocation == "" {
+		currentMetadataLocation = metadataString(dataset.Metadata, "iceberg.current_metadata_location", "iceberg.metadata_location", "iceberg.currentMetadataLocation", "metadata_location")
+	}
+	if previousMetadataLocation == "" {
+		previousMetadataLocation = metadataString(dataset.Metadata, "iceberg.previous_metadata_location", "iceberg.previousMetadataLocation")
+	}
+	out.MetadataPointer = models.IcebergMetadataPointer{Current: currentMetadataLocation, Previous: previousMetadataLocation}
+	if len(schemaRaw) == 0 {
+		schemaRaw = metadataRawJSON(dataset.Metadata, "iceberg.schema", "schema")
+	}
+	if len(schemaRaw) == 0 || !json.Valid(schemaRaw) {
+		schemaRaw = []byte(`{}`)
+	}
+	out.CurrentSchema = models.JSONValue(schemaRaw)
+	if out.BranchSchemaBehavior == "" {
+		out.BranchSchemaBehavior = normalizeIcebergBranchSchemaBehavior(metadataString(dataset.Metadata, "iceberg.branch_schema_behavior", "iceberg.branchSchemaBehavior", "branch_schema_behavior"))
+	}
+	if out.BranchSchemaBehavior == "" {
+		out.BranchSchemaBehavior = "shared"
+	}
+	if len(metadataRaw) == 0 || !json.Valid(metadataRaw) {
+		metadataRaw = []byte(`{}`)
+	}
+	out.Metadata = models.JSONValue(metadataRaw)
+	out.FeatureGaps = decodeIcebergFeatureGaps(featureGapsRaw)
+	if len(out.FeatureGaps) == 0 {
+		out.FeatureGaps = defaultIcebergFeatureGaps()
+	}
+	out.Limitations = make([]string, 0, len(out.FeatureGaps))
+	for _, gap := range out.FeatureGaps {
+		out.Limitations = append(out.Limitations, gap.Message)
+	}
+	if out.UpdatedAt.IsZero() {
+		out.UpdatedAt = time.Now().UTC()
+	}
+}
+
+func deriveIcebergMetadataBridge(dataset models.Dataset) *models.DatasetIcebergMetadataBridge {
+	if !datasetLooksIceberg(dataset) {
+		return nil
+	}
+	out := &models.DatasetIcebergMetadataBridge{
+		DatasetID:            dataset.ID,
+		DatasetRID:           dataset.RID,
+		FormatVersion:        2,
+		BranchSchemaBehavior: "shared",
+		FeatureGaps:          defaultIcebergFeatureGaps(),
+		CurrentSchema:        []byte(`{}`),
+		Metadata:             []byte(`{}`),
+		UpdatedAt:            dataset.UpdatedAt,
+	}
+	hydrateIcebergMetadataBridge(out, dataset, nil, nil, nil, "", "")
+	return out
+}
+
+func datasetLooksIceberg(dataset models.Dataset) bool {
+	for _, value := range []string{dataset.Format, dataset.RID, dataset.StoragePath} {
+		if strings.Contains(strings.ToLower(value), "iceberg") {
+			return true
+		}
+	}
+	if metadataString(dataset.Metadata, "iceberg.table_rid", "iceberg.tableRid", "current_iceberg_snapshot_id", "iceberg.current_snapshot_id") != "" {
+		return true
+	}
+	return len(metadataRawJSON(dataset.Metadata, "iceberg")) > 0
+}
+
+func normalizeIcebergBranchSchemaBehavior(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "shared":
+		return "shared"
+	case "per_branch", "per-branch", "branch":
+		return "per_branch"
+	case "inherit_current", "inherit-current", "inherit":
+		return "inherit_current"
+	default:
+		return ""
+	}
+}
+
+func defaultIcebergFeatureGaps() []models.IcebergFeatureGap {
+	return []models.IcebergFeatureGap{
+		{Code: "restricted_views", Severity: "info", Message: "Restricted views over Iceberg-backed datasets are not yet fully modeled."},
+		{Code: "streaming_syncs", Severity: "info", Message: "Streaming sync behavior is exposed as a platform limitation for Iceberg-backed datasets."},
+		{Code: "time_series_syncs", Severity: "info", Message: "Time series sync and projection behaviors are not represented by the Iceberg metadata bridge."},
+		{Code: "pipeline_runtime_features", Severity: "info", Message: "Some pipeline runtime optimizations remain dataset-format specific and may differ from file-backed datasets."},
+	}
+}
+
+func decodeIcebergFeatureGaps(raw []byte) []models.IcebergFeatureGap {
+	if len(raw) == 0 || !json.Valid(raw) {
+		return nil
+	}
+	out := []models.IcebergFeatureGap{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func metadataString(metadata []byte, paths ...string) string {
+	for _, path := range paths {
+		raw := metadataPath(metadata, path)
+		if value, ok := raw.(string); ok {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func metadataRawJSON(metadata []byte, paths ...string) []byte {
+	for _, path := range paths {
+		raw := metadataPath(metadata, path)
+		if raw == nil {
+			continue
+		}
+		encoded, err := json.Marshal(raw)
+		if err == nil && len(encoded) > 0 && string(encoded) != "null" {
+			return encoded
+		}
+	}
+	return nil
+}
+
+func metadataPath(metadata []byte, path string) any {
+	if len(metadata) == 0 || !json.Valid(metadata) {
+		return nil
+	}
+	var current any
+	if err := json.Unmarshal(metadata, &current); err != nil {
+		return nil
+	}
+	for _, part := range strings.Split(path, ".") {
+		obj, ok := current.(map[string]any)
+		if !ok {
+			return nil
+		}
+		current = obj[part]
+	}
+	return current
+}
+
+func scanPermission(r rowLikeT) (*models.DatasetPermissionEdge, error) {
+	v := &models.DatasetPermissionEdge{}
+	return v, r.Scan(&v.ID, &v.DatasetID, &v.PrincipalKind, &v.PrincipalID, &v.Role, &v.Actions, &v.Source, &v.InheritedFrom, &v.CreatedAt, &v.UpdatedAt)
+}
+
+func scanLineageLink(r rowLikeT) (*models.DatasetLineageLink, error) {
+	v := &models.DatasetLineageLink{}
+	var metadata []byte
+	if err := r.Scan(&v.ID, &v.DatasetID, &v.Direction, &v.TargetRID, &v.TargetKind, &v.RelationKind, &v.PipelineID, &v.WorkflowID, &metadata, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	v.Metadata = metadata
+	return v, nil
+}
+
+func scanFileIndexEntry(r rowLikeT) (*models.DatasetFileIndexEntry, error) {
+	v := &models.DatasetFileIndexEntry{}
+	var metadata []byte
+	if err := r.Scan(&v.ID, &v.DatasetID, &v.Path, &v.StoragePath, &v.EntryType, &v.SizeBytes, &v.ContentType, &metadata, &v.LastModified, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	v.Metadata = metadata
+	return v, nil
+}
+
+func scanRuntimeBranch(r rowLikeT) (*models.RuntimeBranch, error) {
+	v := &models.RuntimeBranch{}
+	var labels []byte
+	if err := r.Scan(&v.ID, &v.RID, &v.DatasetID, &v.DatasetRID, &v.Name, &v.ParentBranchID, &v.HeadTransactionID, &v.CreatedFromTransactionID, &v.LastActivityAt, &labels, &v.FallbackChain, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	if len(labels) == 0 {
+		labels = []byte(`{}`)
+	}
+	v.Labels = labels
+	if v.FallbackChain == nil {
+		v.FallbackChain = []string{}
+	}
+	return v, nil
+}
+
+func runtimeTransactionSelect() string {
+	return `SELECT id, dataset_id, branch_id, branch_name, tx_type, status, summary, metadata, providence, started_by, started_at, committed_at, aborted_at FROM dataset_transactions`
+}
+func scanRuntimeTransaction(r rowLikeT) (*models.RuntimeTransaction, error) {
+	v := &models.RuntimeTransaction{}
+	var metadata, providence []byte
+	if err := r.Scan(&v.ID, &v.DatasetID, &v.BranchID, &v.BranchName, &v.TxType, &v.Status, &v.Summary, &metadata, &providence, &v.StartedBy, &v.StartedAt, &v.CommittedAt, &v.AbortedAt); err != nil {
+		return nil, err
+	}
+	v.Metadata = metadata
+	v.Providence = providence
+	return v, nil
+}
+
+func normalizedDatasetViewKind(body *models.CreateDatasetViewRequest) string {
+	raw := strings.TrimSpace(body.Kind)
+	if raw == "" {
+		raw = strings.TrimSpace(body.ViewType)
+	}
+	raw = strings.ToLower(raw)
+	switch raw {
+	case "logical", "logical_view", "union", "union_view":
+		return models.DatasetViewKindLogical
+	case "materialized", "materialized_view", "sql", "sql_view":
+		return models.DatasetViewKindMaterialized
+	}
+	if len(body.BackingDatasets) > 0 {
+		return models.DatasetViewKindLogical
+	}
+	return models.DatasetViewKindMaterialized
+}
+
+func viewFormatForKind(kind string) string {
+	if kind == models.DatasetViewKindLogical {
+		return "logical_view"
+	}
+	return "view"
+}
+
+func storagePathForViewKind(kind string) *string {
+	if kind == models.DatasetViewKindLogical {
+		return nil
+	}
+	return nil
+}
+
+func viewMetadataForKind(kind string) string {
+	if kind == models.DatasetViewKindLogical {
+		return `{"kind":"logical_view","stores_files":false,"auto_rebuild":true,"transform_input_only":true}`
+	}
+	return `{"kind":"materialized_view"}`
+}
+
+func normalizePrimaryKey(columns []string) ([]string, error) {
+	out := []string{}
+	seen := map[string]bool{}
+	for _, column := range columns {
+		name := strings.TrimSpace(column)
+		if name == "" {
+			continue
+		}
+		if strings.ContainsAny(name, "\x00\r\n\t") {
+			return nil, fmt.Errorf("%w: primary_key contains an invalid column name", ErrValidation)
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, name)
+	}
+	return out, nil
+}
+
+func (r *Repo) hydrateLogicalViewMetadata(ctx context.Context, datasetID uuid.UUID, view *models.DatasetView) error {
+	if view == nil {
+		return nil
+	}
+	if view.PrimaryKey == nil {
+		view.PrimaryKey = []string{}
+	}
+	if view.Kind != models.DatasetViewKindLogical && view.Materialized && !view.TransformInputOnly {
+		return nil
+	}
+	backing, err := r.ListViewBackingDatasets(ctx, datasetID, view.ID)
+	if err != nil {
+		return err
+	}
+	view.BackingDatasets = backing
+	if len(backing) > 0 {
+		view.Kind = models.DatasetViewKindLogical
+		view.Materialized = false
+		view.TransformInputOnly = true
+		view.AutoRebuild = true
+		view.RefreshOnSourceUpdate = true
+	}
+	return nil
+}
+
+func (r *Repo) lockDatasetView(ctx context.Context, tx pgx.Tx, datasetID uuid.UUID, viewID uuid.UUID) error {
+	var id uuid.UUID
+	if err := tx.QueryRow(ctx, `SELECT id FROM dataset_views WHERE dataset_id = $1 AND id = $2 FOR UPDATE`, datasetID, viewID).Scan(&id); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return nil
+}
+
+func (r *Repo) resolveViewBackingInputs(ctx context.Context, backing []models.ViewBackingDatasetInput) ([]models.ViewBackingDataset, error) {
+	if len(backing) == 0 {
+		return nil, fmt.Errorf("%w: backing_datasets is required", ErrValidation)
+	}
+	out := make([]models.ViewBackingDataset, 0, len(backing))
+	seen := map[string]bool{}
+	for i, input := range backing {
+		item, err := r.resolveViewBackingInput(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		key := item.DatasetID.String() + "\x00" + item.Branch
+		if seen[key] {
+			return nil, fmt.Errorf("%w: duplicate backing dataset at position %d", ErrValidation, i)
+		}
+		seen[key] = true
+		item.Position = int32(i)
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (r *Repo) resolveViewBackingInput(ctx context.Context, input models.ViewBackingDatasetInput) (models.ViewBackingDataset, error) {
+	var id uuid.UUID
+	if input.DatasetID != nil && *input.DatasetID != uuid.Nil {
+		id = *input.DatasetID
+	} else if strings.TrimSpace(input.DatasetRID) != "" {
+		resolved, err := r.ResolveDatasetID(ctx, strings.TrimSpace(input.DatasetRID))
+		if err != nil {
+			return models.ViewBackingDataset{}, err
+		}
+		id = resolved
+	} else {
+		return models.ViewBackingDataset{}, fmt.Errorf("%w: backing dataset requires dataset_id or dataset_rid", ErrValidation)
+	}
+	dataset, err := r.GetDataset(ctx, id)
+	if err != nil {
+		return models.ViewBackingDataset{}, err
+	}
+	if dataset == nil {
+		return models.ViewBackingDataset{}, ErrNotFound
+	}
+	rid := strings.TrimSpace(input.DatasetRID)
+	if rid == "" {
+		rid = dataset.RID
+	}
+	if rid == "" {
+		rid = "ri.foundry.main.dataset." + dataset.ID.String()
+	}
+	alias := strings.TrimSpace(input.Alias)
+	if alias == "" {
+		alias = dataset.Name
+	}
+	return models.ViewBackingDataset{
+		DatasetID:       id,
+		DatasetRID:      rid,
+		Branch:          strings.TrimSpace(input.Branch),
+		Alias:           alias,
+		SchemaVersionID: input.SchemaVersionID,
+	}, nil
+}
+
+func datasetViewSelect() string {
+	return `SELECT id, dataset_id, name, description, sql_text, source_branch, source_version, materialized, refresh_on_source_update, COALESCE(view_kind, 'materialized'), COALESCE(primary_key, '[]'::jsonb), auto_rebuild, transform_input_only, format, current_version, storage_path, row_count, schema_fields, last_refreshed_at, created_at, updated_at FROM dataset_views`
+}
+func scanDatasetView(r rowLikeT) (*models.DatasetView, error) {
+	v := &models.DatasetView{}
+	var schema, primaryKey []byte
+	if err := r.Scan(&v.ID, &v.DatasetID, &v.Name, &v.Description, &v.SQLText, &v.SourceBranch, &v.SourceVersion, &v.Materialized, &v.RefreshOnSourceUpdate, &v.Kind, &primaryKey, &v.AutoRebuild, &v.TransformInputOnly, &v.Format, &v.CurrentVersion, &v.StoragePath, &v.RowCount, &schema, &v.LastRefreshedAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	v.SchemaFields = schema
+	if strings.TrimSpace(v.Kind) == "" {
+		if v.Materialized {
+			v.Kind = models.DatasetViewKindMaterialized
+		} else {
+			v.Kind = models.DatasetViewKindLogical
+		}
+	}
+	_ = json.Unmarshal(primaryKey, &v.PrimaryKey)
+	return v, nil
+}
+
+func scanViewOutHeader(r rowLikeT) (*models.ViewOut, error) {
+	v := &models.ViewOut{}
+	return v, r.Scan(&v.ID, &v.DatasetID, &v.BranchID, &v.HeadTransactionID, &v.RequestedBranch, &v.ResolvedBranch, &v.FallbackChain, &v.ComputedAt, &v.FileCount, &v.SizeBytes)
+}
+
+func scanSchemaResponse(r rowLikeT) (*models.SchemaResponse, error) {
+	v := &models.SchemaResponse{}
+	var schemaRaw []byte
+	if err := r.Scan(&v.ViewID, &v.DatasetID, &v.Branch, &schemaRaw, &v.ContentHash, &v.CreatedAt, &v.Unchanged); err != nil {
+		return nil, err
+	}
+	if err := models.UnmarshalJSONValue(schemaRaw, &v.Schema); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func scanQualityRule(r rowLikeT) (*models.DatasetQualityRule, error) {
+	v := &models.DatasetQualityRule{}
+	var config []byte
+	if err := r.Scan(&v.ID, &v.DatasetID, &v.Name, &v.RuleType, &v.Severity, &config, &v.Enabled, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	v.Config = config
+	return v, nil
+}
+
+func scanDatasetHealth(r rowLikeT) (*models.DatasetHealth, error) {
+	v := &models.DatasetHealth{}
+	var nullPct, extras []byte
+	if err := r.Scan(&v.DatasetRID, &v.DatasetID, &v.RowCount, &v.ColCount, &nullPct, &v.FreshnessSeconds, &v.LastCommitAt, &v.TxnFailureRate24H, &v.LastBuildStatus, &v.SchemaDriftFlag, &extras, &v.LastComputedAt); err != nil {
+		return nil, err
+	}
+	if err := models.UnmarshalJSONValue(nullPct, &v.NullPctByColumn); err != nil {
+		return nil, err
+	}
+	v.Extras = extras
+	return v, nil
+}
+
+// Compare, preview, lint, health-policy, and retention-outbox parity helpers.
+func (r *Repo) ResolveDatasetIDByRID(ctx context.Context, datasetRID string) (uuid.UUID, error) {
+	var id uuid.UUID
+	err := r.Pool.QueryRow(ctx, `SELECT id FROM datasets WHERE rid = $1 AND deleted_at IS NULL`, datasetRID).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, ErrNotFound
+	}
+	return id, err
+}
+
+func (r *Repo) GetRuntimeBranch(ctx context.Context, datasetID uuid.UUID, branch string) (*models.RuntimeBranch, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT id, rid, dataset_id, dataset_rid, name, parent_branch_id, head_transaction_id,
+		created_from_transaction_id, last_activity_at, labels, fallback_chain, created_at, updated_at
+		FROM dataset_branches WHERE dataset_id = $1 AND name = $2 AND deleted_at IS NULL AND archived_at IS NULL`, datasetID, branch)
+	v, err := scanRuntimeBranch(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return v, err
+}
+
+func (r *Repo) FindLowestCommonAncestorRID(ctx context.Context, baseBranchID uuid.UUID, compareBranchID uuid.UUID) (*string, error) {
+	row := r.Pool.QueryRow(ctx, `WITH RECURSIVE base_chain AS (
+		SELECT id, rid, parent_branch_id, 0 AS depth FROM dataset_branches WHERE id = $1 AND deleted_at IS NULL
+		UNION ALL
+		SELECT p.id, p.rid, p.parent_branch_id, c.depth + 1 FROM dataset_branches p JOIN base_chain c ON p.id = c.parent_branch_id WHERE p.deleted_at IS NULL
+	), compare_chain AS (
+		SELECT id, rid, parent_branch_id FROM dataset_branches WHERE id = $2 AND deleted_at IS NULL
+		UNION ALL
+		SELECT p.id, p.rid, p.parent_branch_id FROM dataset_branches p JOIN compare_chain c ON p.id = c.parent_branch_id WHERE p.deleted_at IS NULL
+	)
+	SELECT b.rid FROM base_chain b JOIN compare_chain c USING (id) ORDER BY b.depth ASC LIMIT 1`, baseBranchID, compareBranchID)
+	var rid string
+	if err := row.Scan(&rid); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &rid, nil
+}
+
+func (r *Repo) ListCommittedTransactionSummaries(ctx context.Context, branchID uuid.UUID, branchName string, limit int) ([]models.TransactionSummary, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 200
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT 'ri.foundry.main.transaction.' || t.id::text AS transaction_rid,
+		t.id, $2::text AS branch, t.tx_type, t.status, t.committed_at,
+		COUNT(f.logical_path)::int AS files_changed
+		FROM dataset_transactions t
+		LEFT JOIN dataset_transaction_files f ON f.transaction_id = t.id
+		WHERE t.branch_id = $1 AND t.status = 'COMMITTED'
+		GROUP BY t.id, t.tx_type, t.status, t.committed_at
+		ORDER BY COALESCE(t.committed_at, t.started_at) ASC, t.started_at ASC
+		LIMIT $3`, branchID, branchName, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.TransactionSummary{}
+	for rows.Next() {
+		var v models.TransactionSummary
+		if err := rows.Scan(&v.TransactionRID, &v.TransactionID, &v.Branch, &v.TxType, &v.Status, &v.CommittedAt, &v.FilesChanged); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ListConflictingFiles(ctx context.Context, baseBranchID uuid.UUID, compareBranchID uuid.UUID) ([]models.ConflictingFile, error) {
+	rows, err := r.Pool.Query(ctx, `WITH a AS (
+		SELECT DISTINCT ON (f.logical_path) f.logical_path, t.id AS transaction_id, f.content_hash
+		FROM dataset_transactions t JOIN dataset_transaction_files f ON f.transaction_id = t.id
+		WHERE t.branch_id = $1 AND t.status = 'COMMITTED'
+		ORDER BY f.logical_path, COALESCE(t.committed_at, t.started_at) DESC
+	), b AS (
+		SELECT DISTINCT ON (f.logical_path) f.logical_path, t.id AS transaction_id, f.content_hash
+		FROM dataset_transactions t JOIN dataset_transaction_files f ON f.transaction_id = t.id
+		WHERE t.branch_id = $2 AND t.status = 'COMMITTED'
+		ORDER BY f.logical_path, COALESCE(t.committed_at, t.started_at) DESC
+	)
+	SELECT a.logical_path,
+		'ri.foundry.main.transaction.' || a.transaction_id::text AS a_transaction_rid,
+		'ri.foundry.main.transaction.' || b.transaction_id::text AS b_transaction_rid,
+		a.content_hash AS content_hash_a, b.content_hash AS content_hash_b
+	FROM a JOIN b USING (logical_path)
+	ORDER BY a.logical_path`, baseBranchID, compareBranchID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.ConflictingFile{}
+	for rows.Next() {
+		var v models.ConflictingFile
+		if err := rows.Scan(&v.LogicalPath, &v.ATransactionRID, &v.BTransactionRID, &v.ContentHashA, &v.ContentHashB); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) CompareBranches(ctx context.Context, datasetID uuid.UUID, base string, compare string) (*models.BranchCompareResponse, error) {
+	if base == compare {
+		return nil, fmt.Errorf("%w: base and compare must differ", ErrValidation)
+	}
+	baseBranch, err := r.GetRuntimeBranch(ctx, datasetID, base)
+	if err != nil {
+		return nil, err
+	}
+	compareBranch, err := r.GetRuntimeBranch(ctx, datasetID, compare)
+	if err != nil {
+		return nil, err
+	}
+	lca, err := r.FindLowestCommonAncestorRID(ctx, baseBranch.ID, compareBranch.ID)
+	if err != nil {
+		return nil, err
+	}
+	aOnly, err := r.ListCommittedTransactionSummaries(ctx, baseBranch.ID, baseBranch.Name, 200)
+	if err != nil {
+		return nil, err
+	}
+	bOnly, err := r.ListCommittedTransactionSummaries(ctx, compareBranch.ID, compareBranch.Name, 200)
+	if err != nil {
+		return nil, err
+	}
+	conflicts, err := r.ListConflictingFiles(ctx, baseBranch.ID, compareBranch.ID)
+	if err != nil {
+		return nil, err
+	}
+	return &models.BranchCompareResponse{BaseBranch: baseBranch.Name, CompareBranch: compareBranch.Name, LCABranchRID: lca, AOnlyTransactions: aOnly, BOnlyTransactions: bOnly, ConflictingFiles: conflicts}, nil
+}
+
+func (r *Repo) PreviewMetadata(ctx context.Context, datasetID uuid.UUID, branch string) (int64, int64, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT COUNT(*)::bigint AS file_count, COALESCE(SUM(f.size_bytes),0)::bigint AS size_bytes
+		FROM dataset_branches b
+		JOIN dataset_files f ON f.dataset_id = b.dataset_id
+		WHERE b.dataset_id = $1 AND b.name = $2 AND b.deleted_at IS NULL AND f.deleted_at IS NULL`, datasetID, branch)
+	var files, bytes int64
+	return files, bytes, row.Scan(&files, &bytes)
+}
+
+func (r *Repo) ListQualityHistory(ctx context.Context, datasetID uuid.UUID, limit int) ([]models.DatasetQualityHistoryEntry, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT id, dataset_id, score, passed_rules, failed_rules, alerts_count, created_at
+		FROM dataset_quality_history WHERE dataset_id = $1 ORDER BY created_at DESC LIMIT $2`, datasetID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetQualityHistoryEntry{}
+	for rows.Next() {
+		var v models.DatasetQualityHistoryEntry
+		if err := rows.Scan(&v.ID, &v.DatasetID, &v.Score, &v.PassedRules, &v.FailedRules, &v.AlertsCount, &v.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) ListQualityAlerts(ctx context.Context, datasetID uuid.UUID, status *string, limit int) ([]models.DatasetQualityAlert, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 100
+	}
+	rows, err := r.Pool.Query(ctx, `SELECT id, dataset_id, level, kind, message, status, details, created_at, resolved_at
+		FROM dataset_quality_alerts WHERE dataset_id = $1 AND ($2::text IS NULL OR status = $2)
+		ORDER BY created_at DESC LIMIT $3`, datasetID, status, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetQualityAlert{}
+	for rows.Next() {
+		v, err := scanQualityAlert(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) UpsertDatasetHealth(ctx context.Context, h *models.DatasetHealth) (*models.DatasetHealth, error) {
+	nullPct, err := models.MarshalJSONValue(h.NullPctByColumn)
+	if err != nil {
+		return nil, err
+	}
+	row := r.Pool.QueryRow(ctx, `INSERT INTO dataset_health
+		(dataset_rid, dataset_id, row_count, col_count, null_pct_by_column, freshness_seconds, last_commit_at, txn_failure_rate_24h, last_build_status, schema_drift_flag, extras)
+		VALUES ($1,$2,$3,$4,$5::jsonb,$6,$7,$8,$9,$10,$11::jsonb)
+		ON CONFLICT (dataset_rid) DO UPDATE SET dataset_id = EXCLUDED.dataset_id, row_count = EXCLUDED.row_count,
+		col_count = EXCLUDED.col_count, null_pct_by_column = EXCLUDED.null_pct_by_column, freshness_seconds = EXCLUDED.freshness_seconds,
+		last_commit_at = EXCLUDED.last_commit_at, txn_failure_rate_24h = EXCLUDED.txn_failure_rate_24h,
+		last_build_status = EXCLUDED.last_build_status, schema_drift_flag = EXCLUDED.schema_drift_flag, extras = EXCLUDED.extras,
+		last_computed_at = NOW()
+		RETURNING dataset_rid, dataset_id, row_count, col_count, null_pct_by_column, freshness_seconds, last_commit_at, txn_failure_rate_24h, last_build_status, schema_drift_flag, extras, last_computed_at`,
+		h.DatasetRID, h.DatasetID, h.RowCount, h.ColCount, nullPct, h.FreshnessSeconds, h.LastCommitAt, h.TxnFailureRate24H, h.LastBuildStatus, h.SchemaDriftFlag, defaultRawObject(h.Extras))
+	return scanDatasetHealth(row)
+}
+
+func (r *Repo) ListHealthPolicies(ctx context.Context, datasetRID *string, activeOnly bool) ([]models.DatasetHealthPolicy, error) {
+	rows, err := r.Pool.Query(ctx, `SELECT id, name, dataset_rid, all_datasets, check_kind, threshold, severity, active, created_at, updated_at
+		FROM dataset_health_policies WHERE ($1::text IS NULL OR dataset_rid = $1 OR all_datasets = TRUE)
+		AND (NOT $2::boolean OR active = TRUE) ORDER BY name`, datasetRID, activeOnly)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []models.DatasetHealthPolicy{}
+	for rows.Next() {
+		v, err := scanHealthPolicy(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *v)
+	}
+	return out, rows.Err()
+}
+
+func (r *Repo) DatasetLintSummary(ctx context.Context, datasetID uuid.UUID) (*models.DatasetLintSummary, error) {
+	row := r.Pool.QueryRow(ctx, `SELECT
+		COUNT(DISTINCT v.id)::int AS tracked_versions,
+		COUNT(DISTINCT b.id)::int AS branch_count,
+		COUNT(DISTINCT b.id) FILTER (WHERE b.last_activity_at < NOW() - INTERVAL '30 days')::int AS stale_branch_count,
+		COUNT(DISTINCT dv.id) FILTER (WHERE dv.materialized)::int AS materialized_view_count,
+		COUNT(DISTINCT dv.id) FILTER (WHERE dv.refresh_on_source_update)::int AS auto_refresh_view_count,
+		COUNT(DISTINCT t.id)::int AS transaction_count,
+		COUNT(DISTINCT t.id) FILTER (WHERE t.status = 'ABORTED')::int AS failed_transaction_count,
+		COUNT(DISTINCT t.id) FILTER (WHERE t.status = 'OPEN')::int AS pending_transaction_count,
+		COUNT(DISTINCT qr.id) FILTER (WHERE qr.enabled)::int AS enabled_rule_count,
+		COUNT(DISTINCT qa.id) FILTER (WHERE qa.status = 'active')::int AS active_alert_count,
+		COUNT(DISTINCT f.id)::int AS object_count,
+		COUNT(DISTINCT f.id) FILTER (WHERE f.size_bytes < 33554432)::int AS small_file_count,
+		COALESCE(MAX(f.size_bytes),0)::bigint AS largest_object_bytes,
+		COALESCE(AVG(f.size_bytes),0)::bigint AS average_object_size_bytes,
+		MAX(qp.score) AS quality_score
+		FROM datasets d
+		LEFT JOIN dataset_versions v ON v.dataset_id = d.id
+		LEFT JOIN dataset_branches b ON b.dataset_id = d.id AND b.deleted_at IS NULL
+		LEFT JOIN dataset_views dv ON dv.dataset_id = d.id
+		LEFT JOIN dataset_transactions t ON t.dataset_id = d.id
+		LEFT JOIN dataset_quality_rules qr ON qr.dataset_id = d.id
+		LEFT JOIN dataset_quality_alerts qa ON qa.dataset_id = d.id
+		LEFT JOIN dataset_files f ON f.dataset_id = d.id AND f.deleted_at IS NULL
+		LEFT JOIN dataset_profiles qp ON qp.dataset_id = d.id
+		WHERE d.id = $1`, datasetID)
+	v := &models.DatasetLintSummary{}
+	if err := row.Scan(&v.TrackedVersions, &v.BranchCount, &v.StaleBranchCount, &v.MaterializedViewCount, &v.AutoRefreshViewCount, &v.TransactionCount, &v.FailedTransactionCount, &v.PendingTransactionCount, &v.EnabledRuleCount, &v.ActiveAlertCount, &v.ObjectCount, &v.SmallFileCount, &v.LargestObjectBytes, &v.AverageObjectSizeBytes, &v.QualityScore); err != nil {
+		return nil, err
+	}
+	if v.HighSeverity > 0 {
+		v.ResourcePosture = "critical"
+	} else if v.MediumSeverity > 0 || v.ActiveAlertCount > 0 {
+		v.ResourcePosture = "warning"
+	} else {
+		v.ResourcePosture = "healthy"
+	}
+	return v, nil
+}
+
+func (r *Repo) ArchiveBranchForRetentionWithOutbox(ctx context.Context, row models.RetentionRow, graceUntil time.Time, eventPayload models.JSONValue) (bool, error) {
+	tx, err := r.Pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE dataset_branches SET parent_branch_id = $2, updated_at = NOW() WHERE parent_branch_id = $1 AND deleted_at IS NULL`, row.ID, row.ParentBranchID); err != nil {
+		return false, err
+	}
+	cmd, err := tx.Exec(ctx, `UPDATE dataset_branches SET archived_at = NOW(), archive_grace_until = $2, updated_at = NOW() WHERE id = $1 AND archived_at IS NULL AND deleted_at IS NULL`, row.ID, graceUntil)
+	if err != nil {
+		return false, err
+	}
+	if cmd.RowsAffected() == 0 {
+		return false, tx.Rollback(ctx)
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO outbox.events (event_id, aggregate, aggregate_id, payload, topic, created_at)
+		VALUES ($1,'dataset_branch',$2,$3::jsonb,'branch.archived',NOW())
+		ON CONFLICT (event_id) DO NOTHING`, uuid.New(), row.ID.String(), defaultRawObject(eventPayload))
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func scanQualityAlert(r rowLikeT) (*models.DatasetQualityAlert, error) {
+	v := &models.DatasetQualityAlert{}
+	var details []byte
+	if err := r.Scan(&v.ID, &v.DatasetID, &v.Level, &v.Kind, &v.Message, &v.Status, &details, &v.CreatedAt, &v.ResolvedAt); err != nil {
+		return nil, err
+	}
+	v.Details = details
+	return v, nil
+}
+
+func scanHealthPolicy(r rowLikeT) (*models.DatasetHealthPolicy, error) {
+	v := &models.DatasetHealthPolicy{}
+	var threshold []byte
+	if err := r.Scan(&v.ID, &v.Name, &v.DatasetRID, &v.AllDatasets, &v.CheckKind, &threshold, &v.Severity, &v.Active, &v.CreatedAt, &v.UpdatedAt); err != nil {
+		return nil, err
+	}
+	v.Threshold = threshold
+	return v, nil
+}
