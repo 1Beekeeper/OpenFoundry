@@ -1,0 +1,104 @@
+# OMABASE — gitignore
+# Skapad 2026-05-17.
+#
+# Regler för att hålla repo-trädet rent från artefakter som inte hör hemma
+# i git (large data, secrets, compiled output, OS-cruft).
+
+# ═══════════════════════════════════════════════════════════════
+# Secrets (kritiskt — NEVER commit credentials)
+# ═══════════════════════════════════════════════════════════════
+.env
+.env.local
+.env.runtime
+.env.production
+.env.development
+.env.*.local
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.credentials/
+.secrets/
+secrets/
+# 1Password-injection-artefakter
+.env.op-injected
+
+# ═══════════════════════════════════════════════════════════════
+# Operativ data (ALDRIG i git — använd /var/lib/omabase/ på host)
+# ═══════════════════════════════════════════════════════════════
+data/
+volumes/
+storage/data/
+*.sqlite
+*.sqlite3
+*.db
+*.duckdb
+# Docker bind-mount-roots om någon felaktigt skapas i repo-root
+omabase-data/
+
+# ═══════════════════════════════════════════════════════════════
+# Loggar
+# ═══════════════════════════════════════════════════════════════
+*.log
+logs/
+log/
+*.log.*
+.docker/
+
+# ═══════════════════════════════════════════════════════════════
+# Build-output / cache
+# ═══════════════════════════════════════════════════════════════
+node_modules/
+.next/
+.nuxt/
+.cache/
+.parcel-cache/
+.turbo/
+dist/
+build/
+out/
+target/
+# Go
+*.exe
+*.test
+*.prof
+vendor/
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# ═══════════════════════════════════════════════════════════════
+# OS / IDE
+# ═══════════════════════════════════════════════════════════════
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.direnv/
+
+# ═══════════════════════════════════════════════════════════════
+# Local-only OMABASE-arbetet (sparas inte i git)
+# ═══════════════════════════════════════════════════════════════
+.omabase-local/
+.tmp/
+tmp/
+temp/
+scratch/
+
+# ═══════════════════════════════════════════════════════════════
+# Undantag — explicit tracked-templates som inte ska gitignoras
+# ═══════════════════════════════════════════════════════════════
+!.env.example
+!config/.env.example
+!docs/examples/*.env.example
