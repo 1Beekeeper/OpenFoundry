@@ -34,6 +34,11 @@ type Issuer struct {
 func (i *Issuer) IssueTokens(ctx context.Context, user *models.User, authMethods []string) (string, string, error) {
 	now := time.Now()
 
+	roles, perms, err := i.loadRolesAndPerms(ctx, user.ID)
+	if err != nil {
+		return "", "", fmt.Errorf("load roles/perms: %w", err)
+	}
+
 	access := &authmw.Claims{
 		Sub:         user.ID,
 		IAT:         now.Unix(),
@@ -43,8 +48,8 @@ func (i *Issuer) IssueTokens(ctx context.Context, user *models.User, authMethods
 		JTI:         ids.New(),
 		Email:       user.Email,
 		Name:        user.Name,
-		Roles:       []string{}, // slice 6 fills these in
-		Permissions: []string{},
+		Roles:       roles,
+		Permissions: perms,
 		OrgID:       user.OrganizationID,
 		Attributes:  user.Attributes,
 		AuthMethods: authMethods,
@@ -140,6 +145,10 @@ func (i *Issuer) RefreshTokens(ctx context.Context, plaintext string) (string, s
 
 func (i *Issuer) encodeAccessForUser(user *models.User, authMethods []string) (string, error) {
 	now := time.Now()
+	roles, perms, err := i.loadRolesAndPerms(context.Background(), user.ID)
+	if err != nil {
+		return "", fmt.Errorf("load roles/perms: %w", err)
+	}
 	c := &authmw.Claims{
 		Sub:         user.ID,
 		IAT:         now.Unix(),
@@ -149,8 +158,8 @@ func (i *Issuer) encodeAccessForUser(user *models.User, authMethods []string) (s
 		JTI:         ids.New(),
 		Email:       user.Email,
 		Name:        user.Name,
-		Roles:       []string{},
-		Permissions: []string{},
+		Roles:       roles,
+		Permissions: perms,
 		OrgID:       user.OrganizationID,
 		Attributes:  user.Attributes,
 		AuthMethods: authMethods,
@@ -160,6 +169,55 @@ func (i *Issuer) encodeAccessForUser(user *models.User, authMethods []string) (s
 		c.Attributes = json.RawMessage(`{}`)
 	}
 	return authmw.EncodeToken(i.JWT, c)
+}
+
+// loadRolesAndPerms hämtar role-namn + flatten:ade permissions
+// ("resource:action") för en user. Båda returneras tom slice (inte nil)
+// så JSON-encoding matchar tidigare beteende.
+func (i *Issuer) loadRolesAndPerms(ctx context.Context, userID uuid.UUID) ([]string, []string, error) {
+	roles := []string{}
+	roleRows, err := i.Repo.Pool.Query(ctx,
+		`SELECT r.name FROM roles r
+		 JOIN user_roles ur ON ur.role_id = r.id
+		 WHERE ur.user_id = $1
+		 ORDER BY r.name`, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for roleRows.Next() {
+		var n string
+		if err := roleRows.Scan(&n); err != nil {
+			roleRows.Close()
+			return nil, nil, err
+		}
+		roles = append(roles, n)
+	}
+	roleRows.Close()
+	if err := roleRows.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	perms := []string{}
+	permRows, err := i.Repo.Pool.Query(ctx,
+		`SELECT DISTINCT p.resource || ':' || p.action AS perm
+		 FROM permissions p
+		 JOIN role_permissions rp ON rp.permission_id = p.id
+		 JOIN user_roles ur ON ur.role_id = rp.role_id
+		 WHERE ur.user_id = $1
+		 ORDER BY perm`, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	for permRows.Next() {
+		var p string
+		if err := permRows.Scan(&p); err != nil {
+			permRows.Close()
+			return nil, nil, err
+		}
+		perms = append(perms, p)
+	}
+	permRows.Close()
+	return roles, perms, permRows.Err()
 }
 
 func maybe(s string) *string {
